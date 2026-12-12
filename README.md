@@ -29,7 +29,7 @@ mkdir -p data/speakers
 docker compose up --build
 ```
 
-Models may be mounted at `/models/{asr,diarization,campp}` or at `/models`.
+Models may be mounted at `/models/{asr,diarization,campp,redimnet2}` or at `/models`.
 `PARAKEET_ASR_MODEL_FILE` has precedence; `PARAKEET_MODEL_FILE` remains a
 compatibility fallback. Unified is the default. Set
 `PARAKEET_ASR_MODEL_FILE=parakeet-tdt-0.6b-v2-Q8_0.gguf` for rollback.
@@ -71,8 +71,8 @@ in memory; it never stores or replays prior audio. Omit it for the existing
 stateless behavior. Reset a session with
 `DELETE /v1/audio/diarization-sessions/{session_id}` (idempotent 204). Sessions
 expire after `PARAKEET_SPEAKER_SESSION_TTL_SECONDS` (default 3600) and are
-bounded by `PARAKEET_SPEAKER_SESSION_MAX` (default 16). WebSocket and realtime
-endpoints intentionally remain stateless.
+bounded by `PARAKEET_SPEAKER_SESSION_MAX` (default 16). The native WebSocket
+also accepts a session ID with full speech context.
 
 ```bash
 curl http://127.0.0.1:5092/v1/audio/transcriptions \
@@ -101,31 +101,77 @@ sum across those GPUs and are labelled with `gpu_memory_scope=process_total`.
 
 ### Speaker identity and privacy
 
-CAM++ uses 16-kHz audio, 80-bin Kaldi-compatible fbank, dither 0, per-utterance
-feature mean subtraction, and L2-normalized 512-D embeddings. Identity uses
-only non-overlapping diarized regions of at least 500 ms, requires 1,500 ms of
-usable audio by default, rejects near-silence, and caps processing at 15 s per
-speaker.
+CAM++ remains the default. It uses 16 kHz PCM, 80-bin Kaldi fbank,
+per-utterance feature mean subtraction, and normalized 512-dimensional
+embeddings. CAM++ matching requires the existing
+`PARAKEET_IDENTITY_THRESHOLD`. All-speaker matching with multiple profiles
+also requires `PARAKEET_IDENTITY_MARGIN`. Without calibration, verification
+returns `calibration_required` and reports the candidate score.
 
-Templates are atomic mode-`0600` JSON records in `/data/speakers`; the
-directory is mode `0700`. Public APIs never return an embedding. Corrupt or
-model-incompatible records are listed as incompatible and excluded from
-matching. Enrollment never overwrites an ID. For Docker/Unraid bind mounts,
-the mounted speaker-store root must be writable by the container user
-`10001:10001` and private (mode `0700`); the service emits an explicit startup
-error when the mount does not meet those requirements.
+ReDimNet2 is an opt-in CPU backend. Use the Ground Control ReDimNet2 B3
+multilingual export, which takes 16 kHz mono waveform, includes feature
+extraction, and is normalized to 192 dimensions by the gateway.
 
-Threshold and ambiguity margin are unset by default. Enrollment and embedding
-remain available, but matching returns `calibration_required`; full-context
-transcription still returns diarization. A threshold is always required. With
-one compatible enrolled speaker, that threshold alone permits known/unknown
-matching. With multiple candidates, all-speaker matching also requires the
-ambiguity margin. Targeted verification only requires the threshold.
+```sh
+mkdir -p models/redimnet2
+curl -fL https://raw.githubusercontent.com/jxlarrea/kiosk-satellite-ground-control/ad95dd18b4cd11a773603199ee4ac59839387189/models/redimnet2_b3_multi.onnx \
+  -o models/redimnet2/redimnet2_b3_multi.onnx
+echo '55525c06fc909f8949b6e34783ab8d69a27c840ff43ff7dc525f9a2c05c7cb72  models/redimnet2/redimnet2_b3_multi.onnx' | sha256sum -c -
+```
 
-Before calibration, verification remains non-decisive but returns similarity
-data for testing: targeted verification includes `speaker_id`, `display_name`,
-and `score`; all-speaker matching includes the top `candidate_speaker_id`,
-`candidate_display_name`, and `candidate_score`.
+```dotenv
+PARAKEET_IDENTITY_ENABLED=true
+PARAKEET_IDENTITY_BACKEND=redimnet2
+PARAKEET_REDIMNET2_THRESHOLD=0.50
+PARAKEET_REDIMNET2_MARGIN=0.05
+PARAKEET_IDENTITY_INITIAL_SPEECH_SECONDS=1.0
+PARAKEET_IDENTITY_RETRY_INTERVAL_SECONDS=0.25
+PARAKEET_IDENTITY_MAX_SECONDS=4.0
+```
+
+The ReDimNet2 score and runner-up margin are provisional. Set
+`PARAKEET_IDENTITY_FALLBACK_CAMPP=true` to permit a startup fallback if
+ReDimNet2 fails to load. `/health` reports the requested backend, the active
+backend, and the reason for fallback. Enrollment writes that depend on the
+requested model are unavailable during automatic fallback. Set
+`PARAKEET_IDENTITY_BACKEND=campp` and restart for an explicit rollback.
+
+The speaker store retains legacy CAM++ JSON templates. New profiles and
+original uploaded recordings are stored in `/data/speakers/enrollment.sqlite3`
+(mode `0600`) using checkpoint-specific namespaces. Back up the speaker
+directory as voice data. Public APIs return metadata and matching scores.
+Docker and Unraid bind mounts must be writable by user `10001:10001` and
+private (mode `0700`).
+
+### Guided enrollment and migration
+
+Use the web console to record several conversational takes. Speak from different
+positions and distances. ReDimNet2 targets 45 seconds of accepted speech and
+requires at least 10 seconds. Silero excludes silence. The first four seconds
+must sound consistent across shorter sections before they can serve as a
+reference. Later blocks with low agreement are excluded and flagged for review.
+This check can miss mixed or overlapping voices. Record alone for enrollment.
+Profiles average normalized embeddings from four-second windows with a
+two-second hop, using a shorter window for a validated short take.
+
+The existing speaker routes accept the same multipart fields. New operations
+use the same API authentication:
+
+| Method | Route | Use |
+| --- | --- | --- |
+| POST | `/v1/speakers/enrollment-preview` | Analyze repeated `files` and return speech duration and warnings without saving |
+| GET | `/v1/speakers/{speaker_id}/recordings` | List recordings and quality metadata |
+| POST | `/v1/speakers/{speaker_id}/recordings` | Append repeated `files`, optionally labeled `microphone`, `location`, `position`, or `session`, and rebuild |
+| DELETE | `/v1/speakers/{speaker_id}/recordings/{recording_id}` | Remove one recording and recompute the selected profile |
+| POST | `/v1/speakers/{speaker_id}/rebuild` | Regenerate the selected profile from saved recordings |
+
+After switching to ReDimNet2, use **Rebuild profile** on each existing speaker
+with saved recordings. For recordings kept elsewhere, select the existing
+speaker and append the original audio. A speaker with only a legacy CAM++
+template appears as `re_enrollment_required` under ReDimNet2 and retains the
+CAM++ template for rollback. Removing a recording invalidates other generated
+profiles for that speaker. Rebuild each affected model as needed. Deleting the
+speaker removes all of their stored recordings and profiles.
 
 Calibrate from a labeled JSONL file:
 
@@ -154,26 +200,39 @@ production image.
 - `/v1/realtime`: OpenAI-style transcription sessions, base64 PCM16 at 24 kHz,
   server VAD or manual commit.
 
-Both use the same in-process ASR abstraction. Queue depth remains two,
-oversized frames are rejected, and no WebSocket diarization is performed.
+Both use the same in-process ASR abstraction and a two-turn ASR queue.
+The native WebSocket accepts `?speech_context=full&verbose=true` to enable
+speaker events and the final `speech_context` object. An optional
+`speaker_session_id` uses existing Sortformer session continuity. With a
+ReDimNet2 backend, one `speaker_identification` event per turn reports
+`turn_id`, `backend`, `speech_seconds` and `status`, plus the speaker ID and
+score when known. The first attempt follows 1.0 second of accumulated speech
+and runs as audio arrives. Retries run every 250 ms of added speech, up to
+4 seconds. An unresolved turn returns `unknown`. An unavailable backend
+returns `unavailable`.
+
+Early identity is turn-level evidence. The final context labels Sortformer
+slots using their own audio, with early identity available as a fallback
+only for a clean, unambiguous slot lacking enough audio for final matching.
+The final `speech_context.early_identity` also carries the turn-level result.
+The OpenAI-compatible realtime endpoint retains its transcription contract.
+The current LiveKit worker uses completed-turn HTTP uploads and receives its
+identity in the final speech context.
 
 ## Web UI
 
 Set `PARAKEET_WEBUI_ENABLED=true` and open `/` to use the lightweight manual
 speech console. It preserves upload/drop, microphone transcription, playback,
 clickable timestamped words, confidence highlighting, re-run, and TXT/JSON/
-SRT/VTT export. Speech context defaults to `none`, so Sortformer and CAM++ are
-not run unless diarization or full identity context is selected.
+SRT/VTT export. Speech context defaults to `none`. Sortformer and speaker
+identification run when their corresponding speech context is requested.
 
 When enabled by `/info`, the same page renders diarization statistics,
 speaker-aware words, identity states and raw speech-context JSON. It can also
 collect multiple uploaded or microphone enrollment samples, list compatible
 speaker templates, verify a selected speaker (or identify against all), and
 delete a speaker after confirmation. The API key remains in `sessionStorage`.
-Microphone blobs remain in browser memory until an explicit action and are
-discarded when removed or the page closes. Raw enrollment recordings are not
-persisted by the server; only private templates under `/data/speakers` are
-stored, and embeddings are never returned by public APIs.
+Recorded takes stay in browser memory until submitted. Guided preflight uploads takes for analysis without saving them. Saving enrollment retains the originals in the private speaker store.
 
 ## Verification and benchmarking
 
@@ -184,7 +243,7 @@ Normal tests do not download models or require CUDA:
 ```
 
 Set `PARAKEET_REAL_ASR_MODEL`, `PARAKEET_REAL_DIARIZATION_MODEL`, and/or
-`PARAKEET_REAL_CAMPP_MODEL` for opt-in native tests. The benchmark harness
+`PARAKEET_REAL_CAMPP_MODEL` and `PARAKEET_REAL_REDIMNET2_MODEL` for opt-in model tests. See the [speaker benchmark](docs/benchmark-speakers.md) for the comparison and manifest format. The benchmark harness
 covers 2.5 s, 7.5 s, and 12 s clips and records transcript, words, timings,
 model size, and process VRAM:
 
@@ -205,7 +264,8 @@ enabled without the documented 10% full-context p95 win and adequate headroom.
 
 Important variables are `PARAKEET_API_KEYS`, `PARAKEET_ASR_MODEL_FILE`,
 `PARAKEET_DIARIZATION_ENABLED`, `PARAKEET_DIARIZATION_MODEL_FILE`,
-`PARAKEET_IDENTITY_ENABLED`, `PARAKEET_CAMPP_MODEL_FILE`,
+`PARAKEET_IDENTITY_ENABLED`, `PARAKEET_IDENTITY_BACKEND`,
+`PARAKEET_CAMPP_MODEL_FILE`, `PARAKEET_REDIMNET2_MODEL_FILE`,
 `PARAKEET_ASR_DEVICE`, `PARAKEET_DIARIZATION_DEVICE`,
 `PARAKEET_SPEAKER_STORE`, `PARAKEET_IDENTITY_THRESHOLD`,
 `PARAKEET_IDENTITY_MARGIN`, `PARAKEET_IDENTITY_MINIMUM_AUDIO_MS`, and the
@@ -219,6 +279,5 @@ minimum native entropy-based token confidence belonging to each word.
 
 ## Milestone 2
 
-Stateful WebSocket diarization is explicitly deferred. Guest tracking, speech
-separation, and other stateful multi-turn speaker behavior are also out of
+Guest tracking, speech separation, and adaptive speaker enrollment are out of
 scope for this milestone.

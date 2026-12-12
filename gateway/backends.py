@@ -87,7 +87,20 @@ class DiarizationBackend(Protocol):
     async def close(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class EmbeddingSpec:
+    key: str
+    checksum: str
+    preprocessing: str
+    dimension: int
+
+    @property
+    def namespace(self) -> str:
+        return f"{self.key}:{self.checksum}:{self.preprocessing}:{self.dimension}"
+
+
 class SpeakerEmbeddingBackend(Protocol):
+    spec: EmbeddingSpec
     dimension: int
 
     async def embed(self, pcm: np.ndarray) -> np.ndarray: ...
