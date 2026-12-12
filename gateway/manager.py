@@ -13,6 +13,7 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from .artifacts import verify_artifact
+from .audio import DecodedAudio
 from .backends import TranscribeCppASR, TranscribeCppDiarizer, model_identity
 from .speakers import CampPlusONNX, IdentityService, SpeakerStore
 
@@ -120,6 +121,8 @@ class ModelManager:
         self.diarizer = None
         self.embedding = None
         self.identity: IdentityService | None = None
+        self._speaker_comparisons: set[asyncio.Task] = set()
+        self._shutting_down = False
         self.components: dict[str, dict] = {}
         self._asr_factory = asr_factory
         self._diarizer_factory = diarizer_factory
@@ -176,6 +179,26 @@ class ModelManager:
                 self.admitted -= 1
                 if not self.admitted:
                     self.idle.set()
+
+    @property
+    def speaker_comparison_ready(self) -> bool:
+        return not self._shutting_down and self.identity is not None
+
+    async def compare_speakers(self, reference: DecodedAudio, comparison: DecodedAudio) -> dict:
+        async with self.lock:
+            identity = self.identity
+            if self._shutting_down or identity is None:
+                raise HTTPException(503, "speaker_identity_unavailable")
+            task = asyncio.create_task(identity.compare_audio(reference, comparison))
+            self._speaker_comparisons.add(task)
+            task.add_done_callback(self._finish_speaker_comparison)
+        # A cancelled client must not release the CPU backend while native inference is running.
+        return await asyncio.shield(task)
+
+    def _finish_speaker_comparison(self, task: asyncio.Task) -> None:
+        self._speaker_comparisons.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     @staticmethod
     async def _close(value) -> None:
@@ -314,6 +337,8 @@ class ModelManager:
 
     async def shutdown(self) -> None:
         async with self.lock:
+            self._shutting_down = True
+            comparisons = tuple(self._speaker_comparisons)
             self.generation += 1
             self.load_after_unload = False
             self.state = "unloading"
@@ -322,6 +347,7 @@ class ModelManager:
                 self.unload_task = asyncio.create_task(self._unload(pending_load))
             task = self.unload_task
         await task
+        await asyncio.gather(*comparisons, return_exceptions=True)
         embedding = self.embedding
         self.embedding = self.identity = None
         await self._close(embedding)

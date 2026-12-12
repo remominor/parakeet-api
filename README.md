@@ -89,6 +89,7 @@ Additional authenticated endpoints:
 - `GET /v1/speakers` and `GET /v1/speakers/{speaker_id}`
 - `DELETE /v1/speakers/{speaker_id}`
 - `POST /v1/speakers/verify` (one `file`, optional `speaker_id`)
+- `POST /v1/speakers/compare` (one `reference` file and one `comparison` file)
 - `POST /v1/model/load` and `POST /v1/model/unload`
 - `GET /health`, `/readyz`, `/info`, `/stats`, and opt-in `/metrics`
 
@@ -98,6 +99,30 @@ allocation is unavailable; component VRAM remains `null` rather than being
 invented. Health includes `gpu_memory`, a per-GPU list of UUID and process
 memory, while the legacy `vram_allocated_mb`/`vram_reserved_mb` fields are the
 sum across those GPUs and are labelled with `gpu_memory_scope=process_total`.
+
+### Compare two speakers
+
+Upload a reference recording and a comparison recording as multipart files.
+
+```bash
+curl -fsS http://127.0.0.1:5092/v1/speakers/compare \
+  -H 'Authorization: Bearer YOUR_KEY' \
+  -F 'reference=@reference.wav' -F 'comparison=@generated.wav'
+```
+
+The response includes a raw cosine similarity `score` from -1 to 1, the
+active speaker model and revision, its embedding dimension, both original
+decoded durations in seconds, and processing time in milliseconds. Higher
+scores indicate more similar embeddings. The score carries no probability or
+identity decision. Use the same model and revision when comparing scores.
+
+Comparison uses the active CPU speaker model. CAM++ processes up to the
+first 15 seconds of each clip. The
+usual upload limits apply to each file. Comparison requires an initialized
+speaker identity service and stays available through GPU model unload and
+reload. An empty enrollment store works, and comparisons create no speaker
+records. Check `capabilities.speaker_comparison` in `/info`, or use the Speaker
+comparison panel in the WebUI to play and compare both clips.
 
 ### Speaker identity and privacy
 

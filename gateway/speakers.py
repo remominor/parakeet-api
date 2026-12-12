@@ -14,7 +14,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .audio import SAMPLE_RATE
+from .audio import DecodedAudio, SAMPLE_RATE
 from .artifacts import sha256_file
 from .backends import SpeakerSegment
 from .fusion import clean_regions
@@ -272,6 +272,10 @@ def match_embedding(
     return {"status": "known", "speaker_id": top.speaker_id, "display_name": top.display_name, "score": round(top_score, 6)}
 
 
+class InsufficientComparisonAudio(ValueError):
+    pass
+
+
 class IdentityService:
     def __init__(self, backend: CampPlusONNX, store: SpeakerStore, *, threshold: float | None, margin: float | None, minimum_audio: float = 1.5):
         self.backend = backend
@@ -279,6 +283,37 @@ class IdentityService:
         self.threshold = threshold
         self.margin = margin
         self.minimum_audio = minimum_audio
+
+    async def prepare_speaker_audio(self, decoded: DecodedAudio) -> np.ndarray | None:
+        minimum = self.minimum_audio
+        limit = 15
+        pcm = decoded.pcm
+        if not len(pcm) or decoded.duration < minimum or float(np.sqrt(np.mean(np.square(pcm)))) < 1e-4:
+            return None
+        return pcm[:limit * SAMPLE_RATE]
+
+    async def compare_audio(self, reference: DecodedAudio, comparison: DecodedAudio) -> dict:
+        prepared = []
+        for field, decoded in (("reference", reference), ("comparison", comparison)):
+            pcm = await self.prepare_speaker_audio(decoded)
+            if pcm is None or not np.isfinite(pcm).all() or float(np.sqrt(np.mean(np.square(pcm)))) < 1e-4:
+                raise InsufficientComparisonAudio(f"{field}: insufficient_audio")
+            prepared.append(pcm)
+
+        reference_embedding = l2_normalize(await self.backend.embed(prepared[0]))
+        comparison_embedding = l2_normalize(await self.backend.embed(prepared[1]))
+        score = float(np.clip(np.dot(reference_embedding, comparison_embedding), -1.0, 1.0))
+        model = "cam++"
+        revision = CAMPP_REVISION
+        return {
+            "model": model,
+            "revision": revision,
+            "metric": "cosine_similarity",
+            "score": score,
+            "embedding_dimension": reference_embedding.size,
+            "reference_duration": reference.duration,
+            "comparison_duration": comparison.duration,
+        }
 
     async def embedding_for_regions(self, pcm: np.ndarray, regions: list[tuple[float, float]]) -> np.ndarray | None:
         chosen: list[tuple[np.ndarray, float]] = []

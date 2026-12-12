@@ -28,6 +28,15 @@
   </div>
 </section>
 
+<section id="comparisonPanel" class="hidden"><h2>Speaker comparison</h2>
+  <div class="grid">
+    <div><label for="comparisonReference">Reference audio</label> <input id="comparisonReference" type="file" accept="audio/*"><audio id="comparisonReferencePlayback" controls aria-label="Reference audio playback"></audio></div>
+    <div><label for="comparisonCandidate">Comparison audio</label> <input id="comparisonCandidate" type="file" accept="audio/*"><audio id="comparisonCandidatePlayback" controls aria-label="Comparison audio playback"></audio></div>
+  </div>
+  <button id="compareSpeakers" type="button" disabled>Compare speakers</button>
+  <p id="comparisonStatus" class="status" role="status"></p>
+</section>
+
 <script>
 'use strict';
 const $=id=>document.getElementById(id), key=$('key');let file,result,capabilities={},enrollmentSamples=[],verifyFile=null,activeRecording=null;
@@ -81,6 +90,53 @@ function setVerifyFile(selected){if(!selected)return;verifyFile=selected;$('veri
 $('verifyFile').onchange=e=>setVerifyFile(e.target.files[0]);$('verifyRecord').onclick=()=>toggleRecorder($('verifyRecord'),setVerifyFile,'verification');
 $('verify').onclick=async()=>{if(!verifyFile)return;let form=new FormData;form.append('file',verifyFile,verifyFile.name);if($('verifySpeaker').value)form.append('speaker_id',$('verifySpeaker').value);show($('verifyStatus'),'Verifying…');try{let response=await api('/v1/speakers/verify',{method:'POST',body:form}),body=await response.json(),name=body.display_name||body.candidate_display_name,id=body.speaker_id||body.candidate_speaker_id,score=body.score??body.candidate_score;show($('verifyStatus'),`Status: ${body.status}${name?` · ${name}`:''}${id?` · ${id}`:''}${score!=null?` · Score: ${Number(score).toFixed(3)}`:''}`,body.status==='known'?'success':'')}catch(error){show($('verifyStatus'),error.message,'error')}};
 
-async function loadCapabilities(){try{let response=await api('/info'),body=await response.json();capabilities=body.capabilities||{};show($('server'),`${body.model} · ${body.engine}`);let options=$('context').options;options[1].disabled=!capabilities.diarization;options[2].disabled=!capabilities.diarization||!capabilities.speaker_identification;if(options[$('context').selectedIndex].disabled)$('context').value='none';$('identityDisabled').classList.toggle('hidden',!!capabilities.speaker_enrollment);$('identityControls').classList.toggle('hidden',!capabilities.speaker_enrollment);if(capabilities.speaker_enrollment)await loadSpeakers()}catch(error){show($('server'),error.status===401?'Enter a valid API key, then refresh.':error.message,'error')}}
+const comparisonInputs = [$('comparisonReference'), $('comparisonCandidate')];
+const comparisonButton = $('compareSpeakers');
+let comparisonRequest;
+function updateComparisonButton() {
+  comparisonButton.disabled = !!comparisonRequest || comparisonInputs.some(input => !input.files.length);
+}
+for (const input of comparisonInputs) {
+  input.onchange = () => {
+    const audio = $(input.id + 'Playback');
+    if (audio.hasAttribute('src')) URL.revokeObjectURL(audio.src);
+    if (input.files.length) audio.src = objectUrl(input.files[0]);
+    else {
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    comparisonRequest?.abort();
+    comparisonRequest = undefined;
+    show($('comparisonStatus'), '');
+    updateComparisonButton();
+  };
+}
+comparisonButton.onclick = async () => {
+  const [reference, comparison] = comparisonInputs.map(input => input.files[0]);
+  if (!reference || !comparison || comparisonRequest) return;
+  const request = new AbortController();
+  comparisonRequest = request;
+  updateComparisonButton();
+  show($('comparisonStatus'), 'Comparing…');
+  const body = new FormData();
+  body.append('reference', reference);
+  body.append('comparison', comparison);
+  try {
+    const response = await api('/v1/speakers/compare', {method: 'POST', body, signal: request.signal});
+    const result = await response.json();
+    if (comparisonRequest === request) {
+      show($('comparisonStatus'), `Cosine similarity: ${result.score.toFixed(6)} · ${result.model} (${result.revision})`, 'success');
+    }
+  } catch (error) {
+    if (comparisonRequest === request) show($('comparisonStatus'), error.message, 'error');
+  } finally {
+    if (comparisonRequest === request) {
+      comparisonRequest = undefined;
+      updateComparisonButton();
+    }
+  }
+};
+
+async function loadCapabilities(){try{let response=await api('/info'),body=await response.json();capabilities=body.capabilities||{};$('comparisonPanel').classList.toggle('hidden',!capabilities.speaker_comparison);show($('server'),`${body.model} · ${body.engine}`);let options=$('context').options;options[1].disabled=!capabilities.diarization;options[2].disabled=!capabilities.diarization||!capabilities.speaker_identification;if(options[$('context').selectedIndex].disabled)$('context').value='none';$('identityDisabled').classList.toggle('hidden',!!capabilities.speaker_enrollment);$('identityControls').classList.toggle('hidden',!capabilities.speaker_enrollment);if(capabilities.speaker_enrollment)await loadSpeakers()}catch(error){show($('server'),error.status===401?'Enter a valid API key, then refresh.':error.message,'error')}}
 $('refresh').onclick=loadCapabilities;loadCapabilities();renderSamples();
 </script></body></html>

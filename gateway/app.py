@@ -30,7 +30,7 @@ from .audio import SAMPLE_RATE as TARGET_RATE, DecodedAudio, decode_audio, pcm16
 from .backends import SpeakerSegment, TranscriptionResult
 from .fusion import attribute_words, interval_statistics
 from .manager import ModelManager, StackConfig
-from .speakers import SPEAKER_ID_RE, match_embedding
+from .speakers import InsufficientComparisonAudio, SPEAKER_ID_RE, match_embedding
 from .vad import StreamingVad, VadEvent
 
 logging.basicConfig(level=os.getenv("PARAKEET_LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -401,7 +401,7 @@ async def info(request: Request, authorization: str | None = Header(None), x_api
         getattr(manager, "diarizer", None) is not None
         and getattr(manager, "components", {}).get("diarization", {}).get("status") == "ready"
     )
-    return {"service": "parakeet-api", "version": VERSION, "model": manager.model_id, "engine": "transcribe.cpp", "engine_version": TRANSCRIBE_CPP_VERSION, "engine_commit": TRANSCRIBE_CPP_COMMIT, "native": native, "language": ["en"], "uptime_seconds": round(time.monotonic() - request.app.state.started, 1), "confidence_semantics": "minimum native entropy-based token confidence per word", "capabilities": {"word_timestamps": True, "word_confidence": True, "segments": True, "srt": True, "vtt": True, "diarization": diarization_ready, "diarization_max_speakers": 4, "speaker_enrollment": identity_ready, "speaker_identification": identity_ready, "stateful_diarization_sessions": diarization_ready, "websocket_turn_endpointing": True, "realtime_transcription": True, "stateful_websocket_diarization": False, "partial_transcription": False, "translation": False, "prompt": False, "temperature_sampling": False}, "limits": {"max_upload_mb": SETTINGS.limit // 1048576, "websocket_max_frame_bytes": SETTINGS.ws_max_frame_bytes, "websocket_max_utterance_ms": SETTINGS.ws_max_utterance_ms, "websocket_completed_turn_queue": 2, "speaker_session_ttl_seconds": STACK_CONFIG.speaker_session_ttl_seconds, "speaker_session_max": STACK_CONFIG.speaker_session_max}}
+    return {"service": "parakeet-api", "version": VERSION, "model": manager.model_id, "engine": "transcribe.cpp", "engine_version": TRANSCRIBE_CPP_VERSION, "engine_commit": TRANSCRIBE_CPP_COMMIT, "native": native, "language": ["en"], "uptime_seconds": round(time.monotonic() - request.app.state.started, 1), "confidence_semantics": "minimum native entropy-based token confidence per word", "capabilities": {"word_timestamps": True, "word_confidence": True, "segments": True, "srt": True, "vtt": True, "diarization": diarization_ready, "diarization_max_speakers": 4, "speaker_enrollment": identity_ready, "speaker_identification": identity_ready, "speaker_comparison": getattr(manager, "speaker_comparison_ready", False), "stateful_diarization_sessions": diarization_ready, "websocket_turn_endpointing": True, "realtime_transcription": True, "stateful_websocket_diarization": False, "partial_transcription": False, "translation": False, "prompt": False, "temperature_sampling": False}, "limits": {"max_upload_mb": SETTINGS.limit // 1048576, "websocket_max_frame_bytes": SETTINGS.ws_max_frame_bytes, "websocket_max_utterance_ms": SETTINGS.ws_max_utterance_ms, "websocket_completed_turn_queue": 2, "speaker_session_ttl_seconds": STACK_CONFIG.speaker_session_ttl_seconds, "speaker_session_max": STACK_CONFIG.speaker_session_max}}
 
 
 @app.get("/metrics")
@@ -598,12 +598,50 @@ async def delete_speaker(request: Request, speaker_id: str, authorization: str |
 @app.post("/v1/speakers/verify")
 async def verify_speaker(request: Request, file: UploadFile = File(...), speaker_id: str | None = Form(None), authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
     auth(authorization, x_api_key); service = require_identity(request); decoded = await get_audio(file, None)
-    if decoded.duration < STACK_CONFIG.identity_minimum_audio or float(np.sqrt(np.mean(np.square(decoded.pcm)))) < 1e-4: return {"status": "insufficient_audio"}
-    embedding = await service.backend.embed(decoded.pcm[:15 * TARGET_RATE])
+    pcm = await service.prepare_speaker_audio(decoded)
+    if pcm is None:
+        return {"status": "insufficient_audio"}
+    embedding = await service.backend.embed(pcm)
     if speaker_id:
         try: service.store.get(speaker_id)
         except (KeyError, ValueError): raise HTTPException(404, "speaker not found") from None
     return match_embedding(embedding, service.store.list(), threshold=service.threshold, margin=service.margin, target=speaker_id)
+
+
+async def read_comparison_audio(upload: UploadFile, field: str) -> DecodedAudio:
+    try:
+        return await get_audio(upload, None)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, f"{field}: {exc.detail}") from exc
+
+
+@app.post("/v1/speakers/compare")
+async def compare_speakers(
+    request: Request,
+    reference: UploadFile = File(...),
+    comparison: UploadFile = File(...),
+    authorization: str | None = Header(None),
+    x_api_key: str | None = Header(None, alias="X-API-Key"),
+):
+    auth(authorization, x_api_key)
+    manager = request.app.state.model
+    if not getattr(manager, "speaker_comparison_ready", False):
+        raise HTTPException(503, "speaker_identity_unavailable")
+
+    started = time.perf_counter()
+    reference_audio = await read_comparison_audio(reference, "reference")
+    comparison_audio = await read_comparison_audio(comparison, "comparison")
+    try:
+        result = await manager.compare_speakers(reference_audio, comparison_audio)
+    except InsufficientComparisonAudio as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOG.exception("Speaker comparison inference failed")
+        raise HTTPException(500, "speaker_comparison_failed") from exc
+    result["processing_ms"] = round((time.perf_counter() - started) * 1000, 2)
+    return result
 
 
 def vad_values(value: dict[str, Any]) -> dict[str, Any]:
