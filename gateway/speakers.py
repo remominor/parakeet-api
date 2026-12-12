@@ -7,7 +7,7 @@ import os
 import re
 import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -16,7 +16,7 @@ import numpy as np
 
 from .audio import DecodedAudio, SAMPLE_RATE
 from .artifacts import sha256_file
-from .backends import SpeakerSegment
+from .backends import SpeakerEmbeddingBackend, SpeakerModelMetadata, SpeakerSegment
 from .fusion import clean_regions
 
 CAMPP_MODEL = "iic/speech_campplus_sv_en_voxceleb_16k"
@@ -36,6 +36,9 @@ def l2_normalize(value: np.ndarray) -> np.ndarray:
 
 class CampPlusONNX:
     dimension = 512
+    metadata = SpeakerModelMetadata(
+        "cam++", CAMPP_MODEL, CAMPP_REVISION, CAMPP_SHA256, PREPROCESSING, dimension,
+    )
 
     def __init__(self, path: str | Path, *, intra_threads: int = 0, inter_threads: int = 1, concurrency: int = 1):
         import onnxruntime as ort
@@ -277,7 +280,7 @@ class InsufficientComparisonAudio(ValueError):
 
 
 class IdentityService:
-    def __init__(self, backend: CampPlusONNX, store: SpeakerStore, *, threshold: float | None, margin: float | None, minimum_audio: float = 1.5):
+    def __init__(self, backend: SpeakerEmbeddingBackend, store: SpeakerStore, *, threshold: float | None, margin: float | None, minimum_audio: float = 1.5):
         self.backend = backend
         self.store = store
         self.threshold = threshold
@@ -302,17 +305,19 @@ class IdentityService:
 
         reference_embedding = l2_normalize(await self.backend.embed(prepared[0]))
         comparison_embedding = l2_normalize(await self.backend.embed(prepared[1]))
+        metadata = self.backend.metadata
+        if reference_embedding.size != metadata.embedding_dimension or comparison_embedding.size != metadata.embedding_dimension:
+            raise ValueError("embedding dimension does not match the active speaker model")
         score = float(np.clip(np.dot(reference_embedding, comparison_embedding), -1.0, 1.0))
-        model = "cam++"
-        revision = CAMPP_REVISION
         return {
-            "model": model,
-            "revision": revision,
+            **asdict(metadata),
+            "audio_selection": "raw-prefix-v1",
             "metric": "cosine_similarity",
             "score": score,
-            "embedding_dimension": reference_embedding.size,
             "reference_duration": reference.duration,
             "comparison_duration": comparison.duration,
+            "reference_processed_seconds": len(prepared[0]) / SAMPLE_RATE,
+            "comparison_processed_seconds": len(prepared[1]) / SAMPLE_RATE,
         }
 
     async def embedding_for_regions(self, pcm: np.ndarray, regions: list[tuple[float, float]]) -> np.ndarray | None:

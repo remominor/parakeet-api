@@ -26,16 +26,17 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadF
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
-from .audio import SAMPLE_RATE as TARGET_RATE, DecodedAudio, decode_audio, pcm16_audio, wav_bytes
+from .audio import SAMPLE_RATE as TARGET_RATE, AudioDurationLimitExceeded, DecodedAudio, decode_audio, pcm16_audio, wav_bytes
 from .backends import SpeakerSegment, TranscriptionResult
 from .fusion import attribute_words, interval_statistics
-from .manager import ModelManager, StackConfig
+from .manager import MAX_ACTIVE_SPEAKER_COMPARISONS, ModelManager, StackConfig
 from .speakers import InsufficientComparisonAudio, SPEAKER_ID_RE, match_embedding
 from .vad import StreamingVad, VadEvent
 
 logging.basicConfig(level=os.getenv("PARAKEET_LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 LOG = logging.getLogger("parakeet-api")
 VERSION = "2.0.0"
+MAX_COMPARISON_AUDIO_SECONDS = 120
 TRANSCRIBE_CPP_VERSION = "0.2.3"
 TRANSCRIBE_CPP_COMMIT = "63a44d9239d610b3908e8a66b384924cd4a77217"
 FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
@@ -268,11 +269,18 @@ async def get_audio(file: UploadFile | None, audio_url: str | None) -> DecodedAu
     if bool(file and file.filename) == bool(audio_url and audio_url.strip()):
         raise HTTPException(400, "provide exactly one of file or audio_url")
     data = await (read_upload(file) if file and file.filename else download_audio(audio_url.strip()))
+    return await decode_request_audio(data)
+
+
+async def decode_request_audio(data: bytes, *, max_seconds: int | None = None) -> DecodedAudio:
     if not data:
         raise HTTPException(400, "empty upload")
     started = time.perf_counter()
     try:
-        decoded = await asyncio.to_thread(decode_audio, data)
+        max_samples = max_seconds * TARGET_RATE if max_seconds is not None else None
+        decoded = await asyncio.to_thread(decode_audio, data, max_samples=max_samples)
+    except AudioDurationLimitExceeded as exc:
+        raise HTTPException(413, f"decoded audio exceeds {max_seconds} seconds") from exc
     except Exception as exc:
         raise HTTPException(400, f"could not decode audio: {exc}") from exc
     finally:
@@ -401,7 +409,7 @@ async def info(request: Request, authorization: str | None = Header(None), x_api
         getattr(manager, "diarizer", None) is not None
         and getattr(manager, "components", {}).get("diarization", {}).get("status") == "ready"
     )
-    return {"service": "parakeet-api", "version": VERSION, "model": manager.model_id, "engine": "transcribe.cpp", "engine_version": TRANSCRIBE_CPP_VERSION, "engine_commit": TRANSCRIBE_CPP_COMMIT, "native": native, "language": ["en"], "uptime_seconds": round(time.monotonic() - request.app.state.started, 1), "confidence_semantics": "minimum native entropy-based token confidence per word", "capabilities": {"word_timestamps": True, "word_confidence": True, "segments": True, "srt": True, "vtt": True, "diarization": diarization_ready, "diarization_max_speakers": 4, "speaker_enrollment": identity_ready, "speaker_identification": identity_ready, "speaker_comparison": getattr(manager, "speaker_comparison_ready", False), "stateful_diarization_sessions": diarization_ready, "websocket_turn_endpointing": True, "realtime_transcription": True, "stateful_websocket_diarization": False, "partial_transcription": False, "translation": False, "prompt": False, "temperature_sampling": False}, "limits": {"max_upload_mb": SETTINGS.limit // 1048576, "websocket_max_frame_bytes": SETTINGS.ws_max_frame_bytes, "websocket_max_utterance_ms": SETTINGS.ws_max_utterance_ms, "websocket_completed_turn_queue": 2, "speaker_session_ttl_seconds": STACK_CONFIG.speaker_session_ttl_seconds, "speaker_session_max": STACK_CONFIG.speaker_session_max}}
+    return {"service": "parakeet-api", "version": VERSION, "model": manager.model_id, "engine": "transcribe.cpp", "engine_version": TRANSCRIBE_CPP_VERSION, "engine_commit": TRANSCRIBE_CPP_COMMIT, "native": native, "language": ["en"], "uptime_seconds": round(time.monotonic() - request.app.state.started, 1), "confidence_semantics": "minimum native entropy-based token confidence per word", "capabilities": {"word_timestamps": True, "word_confidence": True, "segments": True, "srt": True, "vtt": True, "diarization": diarization_ready, "diarization_max_speakers": 4, "speaker_enrollment": identity_ready, "speaker_identification": identity_ready, "speaker_comparison": getattr(manager, "speaker_comparison_ready", False), "stateful_diarization_sessions": diarization_ready, "websocket_turn_endpointing": True, "realtime_transcription": True, "stateful_websocket_diarization": False, "partial_transcription": False, "translation": False, "prompt": False, "temperature_sampling": False}, "limits": {"max_upload_mb": SETTINGS.limit // 1048576, "speaker_comparison_max_audio_seconds": MAX_COMPARISON_AUDIO_SECONDS, "speaker_comparison_max_active": MAX_ACTIVE_SPEAKER_COMPARISONS, "websocket_max_frame_bytes": SETTINGS.ws_max_frame_bytes, "websocket_max_utterance_ms": SETTINGS.ws_max_utterance_ms, "websocket_completed_turn_queue": 2, "speaker_session_ttl_seconds": STACK_CONFIG.speaker_session_ttl_seconds, "speaker_session_max": STACK_CONFIG.speaker_session_max}}
 
 
 @app.get("/metrics")
@@ -608,9 +616,16 @@ async def verify_speaker(request: Request, file: UploadFile = File(...), speaker
     return match_embedding(embedding, service.store.list(), threshold=service.threshold, margin=service.margin, target=speaker_id)
 
 
-async def read_comparison_audio(upload: UploadFile, field: str) -> DecodedAudio:
+async def read_comparison_upload(upload: UploadFile, field: str) -> bytes:
     try:
-        return await get_audio(upload, None)
+        return await read_upload(upload)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, f"{field}: {exc.detail}") from exc
+
+
+async def decode_comparison_audio(data: bytes, field: str) -> DecodedAudio:
+    try:
+        return await decode_request_audio(data, max_seconds=MAX_COMPARISON_AUDIO_SECONDS)
     except HTTPException as exc:
         raise HTTPException(exc.status_code, f"{field}: {exc.detail}") from exc
 
@@ -629,10 +644,17 @@ async def compare_speakers(
         raise HTTPException(503, "speaker_identity_unavailable")
 
     started = time.perf_counter()
-    reference_audio = await read_comparison_audio(reference, "reference")
-    comparison_audio = await read_comparison_audio(comparison, "comparison")
     try:
-        result = await manager.compare_speakers(reference_audio, comparison_audio)
+        async with manager.admit_speaker_comparison() as run:
+            reference_data = await read_comparison_upload(reference, "reference")
+            comparison_data = await read_comparison_upload(comparison, "comparison")
+
+            async def compare(identity):
+                reference_audio = await decode_comparison_audio(reference_data, "reference")
+                comparison_audio = await decode_comparison_audio(comparison_data, "comparison")
+                return await identity.compare_audio(reference_audio, comparison_audio)
+
+            result = await run(compare)
     except InsufficientComparisonAudio as exc:
         raise HTTPException(422, str(exc)) from exc
     except HTTPException:

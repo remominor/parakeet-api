@@ -110,19 +110,33 @@ curl -fsS http://127.0.0.1:5092/v1/speakers/compare \
   -F 'reference=@reference.wav' -F 'comparison=@generated.wav'
 ```
 
-The response includes a raw cosine similarity `score` from -1 to 1, the
-active speaker model and revision, its embedding dimension, both original
-decoded durations in seconds, and processing time in milliseconds. Higher
+The response includes a raw cosine similarity `score` from -1 to 1. Higher
 scores indicate more similar embeddings. The score carries no probability or
-identity decision. Use the same model and revision when comparing scores.
+identity decision. The active backend reports its short `model` name, full
+`model_id`, `revision`, `artifact_sha256`, `preprocessing`, and
+`embedding_dimension`. Group benchmark scores by the artifact, preprocessing,
+and `audio_selection` identifiers. The `reference_duration` and
+`comparison_duration` fields report full decoded seconds. The corresponding
+`*_processed_seconds` fields report the audio passed to the embedding backend.
+`processing_ms` reports elapsed processing time.
 
 Comparison uses the active CPU speaker model. CAM++ processes up to the
-first 15 seconds of each clip. The
-usual upload limits apply to each file. Comparison requires an initialized
+first 15 seconds of each clip. Each
+clip must satisfy the usual upload byte limit and a 120-second decoded audio
+limit. Oversized clips return HTTP 413. The server admits up to two comparisons
+at a time, including upload reads, decoding, and inference. If both slots are
+busy, it returns HTTP 429. Both limits are advertised in `/info`.
+Comparison requires an initialized
 speaker identity service and stays available through GPU model unload and
 reload. An empty enrollment store works, and comparisons create no speaker
 records. Check `capabilities.speaker_comparison` in `/info`, or use the Speaker
 comparison panel in the WebUI to play and compare both clips.
+
+For the opt-in speech comparison test, set `PARAKEET_REAL_SPEECH_FIXTURES` to a
+directory containing `reference.wav`, `same-speaker.wav` (different text),
+and `different-speaker.wav`. An optional `generated.wav` is scored and checked
+for a valid result. Set `PARAKEET_REAL_CAMPP_MODEL` to the local model file, then
+run `python -m unittest discover -s tests -p test_real_models.py -v`.
 
 ### Speaker identity and privacy
 

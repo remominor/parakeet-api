@@ -8,16 +8,16 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
 
 from .artifacts import verify_artifact
-from .audio import DecodedAudio
 from .backends import TranscribeCppASR, TranscribeCppDiarizer, model_identity
 from .speakers import CampPlusONNX, IdentityService, SpeakerStore
 
 LOG = logging.getLogger("parakeet-api")
+MAX_ACTIVE_SPEAKER_COMPARISONS = 2
 
 
 def env_bool(name: str, default: str = "false") -> bool:
@@ -122,6 +122,7 @@ class ModelManager:
         self.embedding = None
         self.identity: IdentityService | None = None
         self._speaker_comparisons: set[asyncio.Task] = set()
+        self._speaker_comparison_slots = 0
         self._shutting_down = False
         self.components: dict[str, dict] = {}
         self._asr_factory = asr_factory
@@ -184,19 +185,37 @@ class ModelManager:
     def speaker_comparison_ready(self) -> bool:
         return not self._shutting_down and self.identity is not None
 
-    async def compare_speakers(self, reference: DecodedAudio, comparison: DecodedAudio) -> dict:
+    @asynccontextmanager
+    async def admit_speaker_comparison(self):
         async with self.lock:
             identity = self.identity
             if self._shutting_down or identity is None:
                 raise HTTPException(503, "speaker_identity_unavailable")
-            task = asyncio.create_task(identity.compare_audio(reference, comparison))
+            if self._speaker_comparison_slots >= MAX_ACTIVE_SPEAKER_COMPARISONS:
+                raise HTTPException(429, "speaker_comparison_busy")
+            self._speaker_comparison_slots += 1
+
+        task = None
+
+        async def run(compare: Callable[[IdentityService], Awaitable[dict]]) -> dict:
+            nonlocal task
+            if self._shutting_down:
+                raise HTTPException(503, "speaker_identity_unavailable")
+            task = asyncio.create_task(compare(identity))
             self._speaker_comparisons.add(task)
             task.add_done_callback(self._finish_speaker_comparison)
-        # A cancelled client must not release the CPU backend while native inference is running.
-        return await asyncio.shield(task)
+            # The task owns the slot through decoding and native inference, even if the client leaves.
+            return await asyncio.shield(task)
+
+        try:
+            yield run
+        finally:
+            if task is None:
+                self._speaker_comparison_slots -= 1
 
     def _finish_speaker_comparison(self, task: asyncio.Task) -> None:
         self._speaker_comparisons.discard(task)
+        self._speaker_comparison_slots -= 1
         if not task.cancelled():
             task.exception()
 

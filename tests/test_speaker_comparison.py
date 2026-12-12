@@ -8,8 +8,9 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from gateway.audio import DecodedAudio, SAMPLE_RATE, wav_bytes
-from gateway.manager import ModelManager
-from gateway.speakers import IdentityService
+from gateway.backends import SpeakerModelMetadata
+from gateway.manager import MAX_ACTIVE_SPEAKER_COMPARISONS, ModelManager
+from gateway.speakers import CampPlusONNX, IdentityService
 
 
 def wave(amplitude, seconds=2):
@@ -18,6 +19,8 @@ def wave(amplitude, seconds=2):
 
 
 class ComparisonBackend:
+    metadata = CampPlusONNX.metadata
+
     def __init__(self):
         self.closed = False
 
@@ -61,12 +64,43 @@ class ComparisonRoutes(unittest.TestCase):
         self.assertEqual(result["embedding_dimension"], 512)
         self.assertEqual(result["reference_duration"], 2)
         self.assertEqual(result["comparison_duration"], 2)
+        self.assertEqual(result["reference_processed_seconds"], 2)
+        self.assertEqual(result["comparison_processed_seconds"], 2)
+        self.assertEqual(result["audio_selection"], "raw-prefix-v1")
         self.assertGreaterEqual(result["processing_ms"], 0)
 
         self.uploads["reference"], self.uploads["comparison"] = self.uploads["comparison"], self.uploads["reference"]
         self.assertEqual(self.compare().json()["score"], result["score"])
         self.assertEqual(self.store.mock_calls, [])
         self.manager.request_load.assert_not_called()
+
+    def test_metadata_from_active_backend_and_actual_processed_duration(self):
+        self.backend.metadata = SpeakerModelMetadata("test", "test-embedding", "r2", "d" * 64, "test-v3", 256)
+        async def embed(pcm):
+            self.assertLessEqual(pcm.size, 15 * SAMPLE_RATE)
+            return np.ones(256, dtype=np.float32)
+
+        self.backend.embed = embed
+        self.uploads["reference"] = wave(5000, 22)
+        response = self.compare()
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["model"], "test")
+        self.assertEqual(result["model_id"], "test-embedding")
+        self.assertEqual(result["revision"], "r2")
+        self.assertEqual(result["artifact_sha256"], "d" * 64)
+        self.assertEqual(result["preprocessing"], "test-v3")
+        self.assertEqual(result["embedding_dimension"], 256)
+        self.assertEqual(result["reference_duration"], 22)
+        self.assertEqual(result["reference_processed_seconds"], 15)
+
+    def test_route_rejects_audio_beyond_decoded_duration_limit(self):
+        self.uploads["comparison"] = wave(5000, 3)
+        with patch.object(self.app, "MAX_COMPARISON_AUDIO_SECONDS", 2):
+            self.assertEqual(self.client.get("/info").json()["limits"]["speaker_comparison_max_audio_seconds"], 2)
+            response = self.compare()
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["error"]["message"], "comparison: decoded audio exceeds 2 seconds")
 
     def test_each_invalid_input_is_named(self):
         candidates = [
@@ -133,7 +167,11 @@ class ComparisonLifecycle(unittest.IsolatedAsyncioTestCase):
 
         backend.embed = blocked_embed
         audio = DecodedAudio(np.full(2 * SAMPLE_RATE, .2, dtype=np.float32), 2, False)
-        request = asyncio.create_task(manager.compare_speakers(audio, audio))
+        async def compare():
+            async with manager.admit_speaker_comparison() as run:
+                return await run(lambda identity: identity.compare_audio(audio, audio))
+
+        request = asyncio.create_task(compare())
         await asyncio.wait_for(started.wait(), 2)
         await manager.request_unload()
         await asyncio.wait_for(manager.unload_task, 2)
@@ -148,15 +186,33 @@ class ComparisonLifecycle(unittest.IsolatedAsyncioTestCase):
         request.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await request
+        # The cancelled client's slot remains occupied until its backend work has finished.
+        self.assertEqual(manager._speaker_comparison_slots, 1)
         shutdown = asyncio.create_task(manager.shutdown())
         try:
             await asyncio.sleep(0)
             self.assertFalse(manager.speaker_comparison_ready)
-            with self.assertRaises(HTTPException):
-                await manager.compare_speakers(audio, audio)
+            with self.assertRaises(HTTPException) as caught:
+                await compare()
+            self.assertEqual(caught.exception.status_code, 503)
             self.assertFalse(shutdown.done())
             self.assertFalse(backend.closed)
         finally:
             release.set()
             await asyncio.wait_for(shutdown, 2)
         self.assertTrue(backend.closed)
+        self.assertEqual(manager._speaker_comparison_slots, 0)
+
+    async def test_admission_rejects_excess_uploads_and_reuses_released_slots(self):
+        from contextlib import AsyncExitStack
+
+        manager = ModelManager()
+        manager.identity = IdentityService(ComparisonBackend(), Mock(), threshold=None, margin=None)
+        async with AsyncExitStack() as slots:
+            for _ in range(MAX_ACTIVE_SPEAKER_COMPARISONS):
+                await slots.enter_async_context(manager.admit_speaker_comparison())
+            with self.assertRaises(HTTPException) as caught:
+                await slots.enter_async_context(manager.admit_speaker_comparison())
+            self.assertEqual(caught.exception.status_code, 429)
+        async with manager.admit_speaker_comparison():
+            pass

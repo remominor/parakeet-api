@@ -11,6 +11,10 @@ import numpy as np
 SAMPLE_RATE = 16_000
 
 
+class AudioDurationLimitExceeded(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class DecodedAudio:
     pcm: np.ndarray
@@ -34,7 +38,7 @@ def is_wav(data: bytes) -> bool:
     return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
 
 
-def _fast_pcm_wav(data: bytes) -> np.ndarray | None:
+def _fast_pcm_wav(data: bytes, max_samples: int | None) -> np.ndarray | None:
     """Return zero-copy-compatible PCM for the legacy WAV passthrough case."""
     if not is_wav(data):
         return None
@@ -47,17 +51,20 @@ def _fast_pcm_wav(data: bytes) -> np.ndarray | None:
                 or source.getcomptype() != "NONE"
             ):
                 return None
-            frames = source.readframes(source.getnframes())
+            frame_count = source.getnframes()
+            frames = source.readframes(frame_count if max_samples is None else min(frame_count, max_samples + 1))
     except (EOFError, wave.Error):
         return None
     if not frames:
         raise ValueError("audio stream decoded to zero samples")
+    if max_samples is not None and len(frames) > 2 * max_samples:
+        raise AudioDurationLimitExceeded
     return (np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0).copy()
 
 
-def decode_audio(data: bytes) -> DecodedAudio:
-    """Decode a supported container to mono, 16-kHz, contiguous float32 PCM."""
-    pcm = _fast_pcm_wav(data)
+def decode_audio(data: bytes, *, max_samples: int | None = None) -> DecodedAudio:
+    """Decode to mono 16-kHz float32 PCM, rejecting audio beyond any supplied limit."""
+    pcm = _fast_pcm_wav(data, max_samples)
     if pcm is not None:
         return DecodedAudio(pcm, len(pcm) / SAMPLE_RATE, False)
 
@@ -65,6 +72,16 @@ def decode_audio(data: bytes) -> DecodedAudio:
     from av.audio.resampler import AudioResampler
 
     chunks: list[np.ndarray] = []
+    samples = 0
+
+    def append_outputs(outputs) -> None:
+        nonlocal samples
+        for output in outputs:
+            samples += output.samples
+            if max_samples is not None and samples > max_samples:
+                raise AudioDurationLimitExceeded
+            chunks.append(np.frombuffer(output.planes[0], dtype=np.float32, count=output.samples).copy())
+
     with av.open(io.BytesIO(data)) as container:
         if not container.streams.audio:
             raise ValueError("file contains no audio stream")
@@ -72,10 +89,8 @@ def decode_audio(data: bytes) -> DecodedAudio:
         stream.thread_type = "AUTO"
         resampler = AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
         for frame in container.decode(stream):
-            for output in resampler.resample(frame):
-                chunks.append(np.frombuffer(output.planes[0], dtype=np.float32, count=output.samples).copy())
-        for output in resampler.resample(None):
-            chunks.append(np.frombuffer(output.planes[0], dtype=np.float32, count=output.samples).copy())
+            append_outputs(resampler.resample(frame))
+        append_outputs(resampler.resample(None))
     if not chunks:
         raise ValueError("audio stream decoded to zero samples")
     pcm = np.ascontiguousarray(np.concatenate(chunks), dtype=np.float32)

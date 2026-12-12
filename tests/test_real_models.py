@@ -1,5 +1,6 @@
 import os
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -12,6 +13,36 @@ class RealModelTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await backend.transcribe(np.zeros(16000, dtype=np.float32), 1.0)
             self.assertIsInstance(result.text, str)
+        finally:
+            await backend.close()
+
+    @unittest.skipUnless(os.getenv("PARAKEET_REAL_SPEECH_FIXTURES"), "set PARAKEET_REAL_SPEECH_FIXTURES for speech comparisons")
+    async def test_speaker_comparison_on_speech_pairs(self):
+        from gateway.audio import SAMPLE_RATE, decode_audio
+        from gateway.speakers import CampPlusONNX, IdentityService
+
+        path = os.getenv("PARAKEET_REAL_CAMPP_MODEL")
+        if not path:
+            self.skipTest("set a real CAM++ model path")
+        fixtures = Path(os.environ["PARAKEET_REAL_SPEECH_FIXTURES"])
+
+        def load(name):
+            return decode_audio((fixtures / name).read_bytes(), max_samples=120 * SAMPLE_RATE)
+
+        reference, same, different = map(load, ("reference.wav", "same-speaker.wav", "different-speaker.wav"))
+        generated = load("generated.wav") if (fixtures / "generated.wav").is_file() else None
+        backend = CampPlusONNX(path)
+        try:
+            service = IdentityService(backend, None, threshold=None, margin=None)
+            same_result = await service.compare_audio(reference, same)
+            different_result = await service.compare_audio(reference, different)
+            self.assertGreater(same_result["score"], different_result["score"])
+            self.assertEqual(same_result["model_id"], backend.metadata.model_id)
+            self.assertEqual(same_result["artifact_sha256"], backend.metadata.artifact_sha256)
+            self.assertEqual(same_result["embedding_dimension"], backend.metadata.embedding_dimension)
+            if generated is not None:
+                generated_result = await service.compare_audio(reference, generated)
+                self.assertTrue(-1 <= generated_result["score"] <= 1)
         finally:
             await backend.close()
 

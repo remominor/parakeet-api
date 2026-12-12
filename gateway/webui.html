@@ -35,6 +35,7 @@
   </div>
   <button id="compareSpeakers" type="button" disabled>Compare speakers</button>
   <p id="comparisonStatus" class="status" role="status"></p>
+  <details id="comparisonDetails" class="hidden"><summary>Comparison details</summary><pre id="comparisonMetadata"></pre></details>
 </section>
 
 <script>
@@ -92,6 +93,8 @@ $('verify').onclick=async()=>{if(!verifyFile)return;let form=new FormData;form.a
 
 const comparisonInputs = [$('comparisonReference'), $('comparisonCandidate')];
 const comparisonButton = $('compareSpeakers');
+const comparisonDetails = $('comparisonDetails');
+const comparisonMetadata = $('comparisonMetadata');
 let comparisonRequest;
 function updateComparisonButton() {
   comparisonButton.disabled = !!comparisonRequest || comparisonInputs.some(input => !input.files.length);
@@ -108,6 +111,9 @@ for (const input of comparisonInputs) {
     comparisonRequest?.abort();
     comparisonRequest = undefined;
     show($('comparisonStatus'), '');
+    comparisonDetails.classList.add('hidden');
+    comparisonDetails.open = false;
+    comparisonMetadata.textContent = '';
     updateComparisonButton();
   };
 }
@@ -118,6 +124,7 @@ comparisonButton.onclick = async () => {
   comparisonRequest = request;
   updateComparisonButton();
   show($('comparisonStatus'), 'Comparing…');
+  comparisonDetails.classList.add('hidden');
   const body = new FormData();
   body.append('reference', reference);
   body.append('comparison', comparison);
@@ -125,10 +132,23 @@ comparisonButton.onclick = async () => {
     const response = await api('/v1/speakers/compare', {method: 'POST', body, signal: request.signal});
     const result = await response.json();
     if (comparisonRequest === request) {
-      show($('comparisonStatus'), `Cosine similarity: ${result.score.toFixed(6)} · ${result.model} (${result.revision})`, 'success');
+      show($('comparisonStatus'), `Cosine similarity: ${result.score.toFixed(6)} · ${result.model}`, 'success');
+      comparisonMetadata.textContent = [
+        `Model: ${result.model_id}`,
+        `Revision: ${result.revision}`,
+        `Artifact SHA-256: ${result.artifact_sha256}`,
+        `Preprocessing: ${result.preprocessing}`,
+        `Audio selection: ${result.audio_selection}`,
+        `Embedding dimensions: ${result.embedding_dimension}`,
+        `Reference: ${result.reference_processed_seconds.toFixed(2)} s used of ${result.reference_duration.toFixed(2)} s`,
+        `Comparison: ${result.comparison_processed_seconds.toFixed(2)} s used of ${result.comparison_duration.toFixed(2)} s`,
+      ].join('\n');
+      comparisonDetails.classList.remove('hidden');
     }
   } catch (error) {
-    if (comparisonRequest === request) show($('comparisonStatus'), error.message, 'error');
+    if (comparisonRequest === request) {
+      show($('comparisonStatus'), error.status === 429 ? 'Speaker comparison is busy. Try again shortly.' : error.message, 'error');
+    }
   } finally {
     if (comparisonRequest === request) {
       comparisonRequest = undefined;

@@ -87,8 +87,19 @@ class DiarizationBackend(Protocol):
     async def close(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class SpeakerModelMetadata:
+    model: str
+    model_id: str
+    revision: str
+    artifact_sha256: str
+    preprocessing: str
+    embedding_dimension: int
+
+
 class SpeakerEmbeddingBackend(Protocol):
     dimension: int
+    metadata: SpeakerModelMetadata
 
     async def embed(self, pcm: np.ndarray) -> np.ndarray: ...
     async def close(self) -> None: ...
