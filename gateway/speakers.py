@@ -1,4 +1,4 @@
-"""CAM++ speaker embeddings, private template storage, and identity matching."""
+"""Speaker embedding backends, legacy CAM++ storage, and identity matching."""
 from __future__ import annotations
 
 import asyncio
@@ -15,15 +15,20 @@ from typing import Iterable
 import numpy as np
 
 from .audio import DecodedAudio, SAMPLE_RATE
-from .artifacts import sha256_file
-from .backends import SpeakerEmbeddingBackend, SpeakerModelMetadata, SpeakerSegment
+from .artifacts import ARTIFACTS, sha256_file
+from .backends import EmbeddingSpec, SpeakerEmbeddingBackend, SpeakerModelMetadata, SpeakerSegment
 from .fusion import clean_regions
 
 CAMPP_MODEL = "iic/speech_campplus_sv_en_voxceleb_16k"
 CAMPP_REVISION = "v1.0.2"
 CAMPP_SHA256 = "357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b"
 PREPROCESSING = "kaldi-fbank-16k-80bin-dither0-utterance-mean-v1"
+REDIMNET2_SIZE, REDIMNET2_SHA256 = ARTIFACTS["redimnet2_b3_multi.onnx"]
 SPEAKER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+CAMPP = EmbeddingSpec("campp", CAMPP_SHA256, PREPROCESSING, 512)
+REDIMNET2 = EmbeddingSpec("redimnet2", REDIMNET2_SHA256, "waveform-16k-mono-f32-v1", 192)
 
 
 def l2_normalize(value: np.ndarray) -> np.ndarray:
@@ -35,9 +40,10 @@ def l2_normalize(value: np.ndarray) -> np.ndarray:
 
 
 class CampPlusONNX:
-    dimension = 512
+    spec = CAMPP
+    dimension = spec.dimension
     metadata = SpeakerModelMetadata(
-        "cam++", CAMPP_MODEL, CAMPP_REVISION, CAMPP_SHA256, PREPROCESSING, dimension,
+        "cam++", CAMPP_MODEL, CAMPP_REVISION, spec.checksum, spec.preprocessing, spec.dimension,
     )
 
     def __init__(self, path: str | Path, *, intra_threads: int = 0, inter_threads: int = 1, concurrency: int = 1):
@@ -84,13 +90,68 @@ class CampPlusONNX:
     async def embed(self, pcm: np.ndarray) -> np.ndarray:
         features = await asyncio.to_thread(self.features, pcm)
         async with self._semaphore:
-            output = await asyncio.to_thread(
-                self._session.run, [self._output_name], {self._input_name: features}
-            )
+            return l2_normalize(await asyncio.to_thread(self.infer, features))
+
+    def infer(self, features: np.ndarray) -> np.ndarray:
+        output = self._session.run([self._output_name], {self._input_name: features})
         embedding = np.asarray(output[0], dtype=np.float32)
         if embedding.shape != (1, self.dimension):
             raise ValueError(f"CAM++ returned {embedding.shape}, expected [1, 512]")
-        return l2_normalize(embedding[0])
+        return embedding[0]
+
+    async def close(self) -> None:
+        self._session = None
+
+
+class ReDimNet2ONNX:
+    spec = REDIMNET2
+    dimension = spec.dimension
+    metadata = SpeakerModelMetadata(
+        "redimnet2", "redimnet2_b3_multi", f"sha256:{spec.checksum}",
+        spec.checksum, spec.preprocessing, spec.dimension,
+    )
+
+    def __init__(self, path: str | Path, *, intra_threads: int = 2, inter_threads: int = 1, concurrency: int = 1):
+        import onnxruntime as ort
+
+        path = Path(path)
+        if path.stat().st_size != REDIMNET2_SIZE or sha256_file(path) != self.spec.checksum:
+            raise ValueError(f"ReDimNet2 B3 checksum or size mismatch for {path}")
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = intra_threads
+        options.inter_op_num_threads = inter_threads
+        self._session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+        inputs, outputs = self._session.get_inputs(), self._session.get_outputs()
+        if (
+            len(inputs) != 1 or len(outputs) != 1
+            or inputs[0].name != "waveform" or outputs[0].name != "embedding"
+            or inputs[0].type != "tensor(float)" or outputs[0].type != "tensor(float)"
+            or len(inputs[0].shape) != 2 or len(outputs[0].shape) != 2
+            or outputs[0].shape[-1] != self.dimension
+        ):
+            raise ValueError("ReDimNet2 B3 requires float32 waveform [batch, samples] and embedding [batch, 192]")
+        self._semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    def infer(self, waveform: np.ndarray) -> np.ndarray:
+        output = self._session.run(["embedding"], {"waveform": waveform})[0]
+        if output.shape != (1, self.dimension):
+            raise ValueError(f"ReDimNet2 B3 returned unexpected embedding shape {output.shape}")
+        return output[0]
+
+    async def embed(self, pcm: np.ndarray) -> np.ndarray:
+        waveform = np.ascontiguousarray(pcm, dtype=np.float32)
+        if waveform.ndim != 1 or waveform.size < SAMPLE_RATE // 2 or not np.isfinite(waveform).all():
+            raise ValueError("ReDimNet2 B3 requires at least 0.5 seconds of finite mono waveform")
+        await self._semaphore.acquire()
+        job = asyncio.create_task(asyncio.to_thread(self.infer, waveform[None, :]))
+
+        def release(done: asyncio.Task) -> None:
+            self._semaphore.release()
+            if not done.cancelled():
+                done.exception()
+
+        job.add_done_callback(release)
+        return l2_normalize(await asyncio.shield(job))
 
     async def close(self) -> None:
         self._session = None
@@ -106,6 +167,7 @@ class SpeakerRecord:
     updated_at: str
     compatibility: str = "compatible"
     error: str | None = None
+    namespace: str = CAMPP.namespace
 
     def public(self) -> dict:
         out = {
@@ -253,13 +315,20 @@ def match_embedding(
     threshold: float | None,
     margin: float | None,
     target: str | None = None,
+    spec: EmbeddingSpec = CAMPP,
 ) -> dict:
-    compatible = [item for item in records if item.compatibility == "compatible" and item.embedding is not None]
+    query = l2_normalize(embedding)
+    if query.shape != (spec.dimension,):
+        raise ValueError("query embedding dimension does not match its model")
+    compatible = [
+        item for item in records
+        if item.compatibility == "compatible" and item.namespace == spec.namespace
+        and item.embedding is not None and item.embedding.shape == query.shape
+    ]
     if target is not None:
         compatible = [item for item in compatible if item.speaker_id == target]
     if not compatible:
         return {"status": "calibration_required"} if threshold is None else {"status": "unknown", "score": None}
-    query = l2_normalize(embedding)
     ranked = sorted(((float(np.dot(query, item.embedding)), item) for item in compatible), reverse=True, key=lambda value: value[0])
     top_score, top = ranked[0]
     if threshold is None:
@@ -280,19 +349,34 @@ class InsufficientComparisonAudio(ValueError):
 
 
 class IdentityService:
-    def __init__(self, backend: SpeakerEmbeddingBackend, store: SpeakerStore, *, threshold: float | None, margin: float | None, minimum_audio: float = 1.5):
+    def __init__(self, backend: SpeakerEmbeddingBackend, store: SpeakerStore, *, threshold: float | None, margin: float | None, minimum_audio: float = 1.5, enrollment=None):
         self.backend = backend
         self.store = store
         self.threshold = threshold
         self.margin = margin
         self.minimum_audio = minimum_audio
+        self.spec = getattr(backend, "spec", CAMPP)
+        self.enrollment = enrollment
+
+    async def match_audio(self, pcm: np.ndarray, *, target: str | None = None) -> dict:
+        records = await asyncio.to_thread(self.store.list)
+        if not any(item.embedding is not None for item in records):
+            return {"status": "calibration_required"} if self.threshold is None else {"status": "unknown", "score": None}
+        return self.match(await self.backend.embed(pcm), records, target=target)
+
+    def match(self, embedding: np.ndarray, records: list[SpeakerRecord], *, target: str | None = None) -> dict:
+        return match_embedding(embedding, records, threshold=self.threshold, margin=self.margin, target=target, spec=self.spec)
 
     async def prepare_speaker_audio(self, decoded: DecodedAudio) -> np.ndarray | None:
-        minimum = self.minimum_audio
-        limit = 15
+        minimum = .5 if self.spec == REDIMNET2 else self.minimum_audio
+        limit = 4 if self.spec == REDIMNET2 else 15
         pcm = decoded.pcm
         if not len(pcm) or decoded.duration < minimum or float(np.sqrt(np.mean(np.square(pcm)))) < 1e-4:
             return None
+        if self.spec == REDIMNET2:
+            pcm = await self.enrollment.voiced(pcm)
+            if len(pcm) < minimum * SAMPLE_RATE:
+                return None
         return pcm[:limit * SAMPLE_RATE]
 
     async def compare_audio(self, reference: DecodedAudio, comparison: DecodedAudio) -> dict:
@@ -311,7 +395,7 @@ class IdentityService:
         score = float(np.clip(np.dot(reference_embedding, comparison_embedding), -1.0, 1.0))
         return {
             **asdict(metadata),
-            "audio_selection": "raw-prefix-v1",
+            "audio_selection": "silero-vad-speech-prefix-v1" if self.spec == REDIMNET2 else "raw-prefix-v1",
             "metric": "cosine_similarity",
             "score": score,
             "reference_duration": reference.duration,
@@ -321,6 +405,14 @@ class IdentityService:
         }
 
     async def embedding_for_regions(self, pcm: np.ndarray, regions: list[tuple[float, float]]) -> np.ndarray | None:
+        if self.spec == REDIMNET2:
+            parts = [pcm[round(start * SAMPLE_RATE):round(end * SAMPLE_RATE)] for start, end in regions]
+            if sum(map(len, parts)) < self.minimum_audio * SAMPLE_RATE:
+                return None
+            speech = np.concatenate(parts)[:4 * SAMPLE_RATE]
+            if float(np.sqrt(np.mean(np.square(speech)))) < 1e-4:
+                return None
+            return await self.backend.embed(speech)
         chosen: list[tuple[np.ndarray, float]] = []
         remaining = 15.0
         for start, end in regions:
@@ -341,12 +433,12 @@ class IdentityService:
 
     async def identify(self, pcm: np.ndarray, segments: list[SpeakerSegment]) -> dict[str, dict]:
         output: dict[str, dict] = {}
-        records = self.store.list()
+        records = await asyncio.to_thread(self.store.list)
         for speaker in dict.fromkeys(item.speaker for item in segments):
             embedding = await self.embedding_for_regions(pcm, clean_regions(segments, speaker))
             output[speaker] = (
                 {"status": "insufficient_audio"}
                 if embedding is None
-                else match_embedding(embedding, records, threshold=self.threshold, margin=self.margin)
+                else self.match(embedding, records)
             )
         return output

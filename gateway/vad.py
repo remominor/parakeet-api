@@ -15,6 +15,7 @@ class VadEvent:
     audio: bytes | None = None
     audio_start_ms: float | None = None
     audio_end_ms: float | None = None
+    start_sample: int | None = None
 
 @dataclass
 class StreamingVad:
@@ -24,13 +25,38 @@ class StreamingVad:
     min_silence_ms: int = 350
     speech_pad_ms: int = 120
     max_utterance_ms: int = 8_000
+    emit_speech_frames: bool = False
+    session: ort.InferenceSession | None = field(default=None, repr=False)
     _session: ort.InferenceSession = field(init=False); _state: np.ndarray = field(init=False); _context: np.ndarray = field(init=False)
     _pending: bytearray = field(default_factory=bytearray, init=False); _pre_roll: bytearray = field(default_factory=bytearray, init=False); _turn: bytearray = field(default_factory=bytearray, init=False)
     _triggered: bool = field(default=False, init=False); _silence_samples: int = field(default=0, init=False); _samples_seen: int = field(default=0, init=False); _turn_start_sample: int = field(default=0, init=False)
 
     def __post_init__(self):
-        options = ort.SessionOptions(); options.intra_op_num_threads = 1; options.inter_op_num_threads = 1
-        self._session = ort.InferenceSession(str(self.model_path), sess_options=options, providers=["CPUExecutionProvider"]); self._reset_model()
+        self._session = self.session if self.session is not None else self.open_session(self.model_path)
+        self._reset_model()
+
+    @staticmethod
+    def open_session(path: Path) -> ort.InferenceSession:
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = options.inter_op_num_threads = 1
+        return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+    def voiced_frames(self, pcm: np.ndarray):
+        """Yield voiced samples with their original recording offsets."""
+        self._reset_model()
+        quantized = np.rint(np.clip(pcm, -1, 32767 / 32768) * 32768).astype("<i2")
+        speaking = False
+        for offset in range(0, len(quantized), WINDOW_SAMPLES):
+            window = quantized[offset:offset + WINDOW_SAMPLES]
+            padded = np.pad(window, (0, WINDOW_SAMPLES - len(window))) if len(window) < WINDOW_SAMPLES else window
+            probability = self._probability(padded.tobytes())
+            speaking = probability >= (max(.01, self.threshold - .15) if speaking else self.threshold)
+            if speaking:
+                yield offset, pcm[offset:offset + len(window)]
+
+    def voiced_audio(self, pcm: np.ndarray) -> np.ndarray:
+        parts = [samples for _, samples in self.voiced_frames(pcm)]
+        return np.concatenate(parts) if parts else np.empty(0, dtype=np.float32)
     @property
     def _pad_bytes(self): return self.speech_pad_ms * SAMPLE_RATE * 2 // 1000
     @property
@@ -70,9 +96,13 @@ class StreamingVad:
                 if speaking:
                     self._triggered=True;self._turn_start_sample=max(0,window_start-len(self._pre_roll)//2);self._turn.extend(self._pre_roll);self._turn.extend(window);self._silence_samples=0
                     events.append(VadEvent("speech_started",audio_start_ms=self._turn_start_sample*1000/SAMPLE_RATE))
+                    if self.emit_speech_frames:
+                        events.append(VadEvent("speech_frame", window, start_sample=window_start-self._turn_start_sample))
                 else:self._append_pre_roll(window)
                 continue
             self._turn.extend(window)
+            if self.emit_speech_frames and (speaking or not self._silence_samples and probability >= max(self.threshold-.15,.01)):
+                events.append(VadEvent("speech_frame", window, start_sample=window_start-self._turn_start_sample))
             if speaking:self._silence_samples=0
             elif probability < max(self.threshold-.15,.01):self._silence_samples+=WINDOW_SAMPLES
             if self._silence_samples>=self._silence_limit or len(self._turn)//2>=self._max_samples:

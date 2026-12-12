@@ -62,7 +62,7 @@ PY
 COPY docker-entrypoint.sh /usr/local/bin/parakeet-api
 RUN chmod 0555 /usr/local/bin/parakeet-api \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin parakeet \
-    && mkdir -p /models/asr /models/diarization /models/campp /data/speakers \
+    && mkdir -p /models/asr /models/diarization /models/campp /models/redimnet2 /data/speakers \
     && chown -R parakeet:parakeet /data/speakers
 USER parakeet
 EXPOSE 8080

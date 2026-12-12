@@ -9,6 +9,7 @@ ARTIFACTS = {
     "diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf": (139_310_336, "a5dacdc650790266c7a362e54e6bf51952015487edaa606c4e11632bc32442a9"),
     "parakeet-tdt-0.6b-v2-Q8_0.gguf": (729_574_912, "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa"),
     "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx": (29_596_978, "357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b"),
+    "redimnet2_b3_multi.onnx": (19_365_670, "55525c06fc909f8949b6e34783ab8d69a27c840ff43ff7dc525f9a2c05c7cb72"),
 }
 
 

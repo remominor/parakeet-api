@@ -14,7 +14,8 @@ from gateway.audio import wav_bytes
 import numpy as np
 
 from gateway.backends import SpeakerSegment, TranscriptionResult, Word
-from gateway.speakers import IdentityService, SpeakerStore
+from gateway.enrollment import EnrollmentService, EnrollmentStore
+from gateway.speakers import CAMPP, IdentityService
 
 
 class FakeASR:
@@ -228,10 +229,82 @@ class RouteTests(unittest.TestCase):
         manager.diarizer.release.set(); request_thread.join(2); unload_thread.join(2)
         self.assertTrue(unload_done.is_set()); self.assertTrue(manager.diarizer.closed); self.assertEqual(response_box["response"].status_code, 200)
 
+    def test_native_ws_early_identity_arrives_before_turn_end_and_diarization(self):
+        from gateway.speakers import REDIMNET2
+        from gateway.vad import StreamingVad
+
+        manager = self.client.app.state.model
+        calls = []
+
+        async def early(pcm):
+            calls.append(("early", len(pcm)))
+            return {"status": "known", "speaker_id": "alice", "score": .9}
+
+        async def identify(_pcm, _segments):
+            calls.append(("final", None))
+            return {"speaker_0": {"status": "insufficient_audio"}}
+
+        manager.identity = SimpleNamespace(spec=REDIMNET2, match_audio=early, identify=identify)
+        manager.diarizer = FakeDiarizer()
+        with patch.object(StreamingVad, "open_session", return_value=object()), patch.object(StreamingVad, "_probability", return_value=.99):
+            with self.client.websocket_connect("/v1/audio/transcriptions/ws?speech_context=full") as ws:
+                self.assertEqual(ws.receive_json()["type"], "ready")
+                ws.send_bytes(b"\0\1" * 16384)
+                self.assertEqual(ws.receive_json()["type"], "speech_started")
+                event = ws.receive_json()
+                self.assertEqual((event["type"], event["speaker_id"], event["speech_seconds"]), ("speaker_identification", "alice", 1))
+                self.assertEqual(calls, [("early", 16000)])
+                ws.send_json({"type": "commit"})
+                self.assertEqual(ws.receive_json()["type"], "speech_stopped")
+                final = ws.receive_json()
+                self.assertEqual(final["speech_context"]["segments"][0]["speaker"], "alice")
+                self.assertEqual(final["speech_context"]["segments"][0]["speaker_slot"], "speaker_0")
+                self.assertEqual(final["speech_context"]["early_identity"]["speaker_id"], "alice")
+                self.assertEqual(calls[-1][0], "final")
+
+    def test_guided_recording_lifecycle(self):
+        from gateway.speakers import REDIMNET2
+
+        backend = FakeEmbedding()
+        backend.spec = REDIMNET2
+
+        async def embed(_pcm):
+            return np.ones(192, np.float32) / np.sqrt(192)
+
+        backend.embed = embed
+        heard = (6000).to_bytes(2, "little", signed=True)
+        sample = wav_bytes(b"\0\0" * 32000 + heard * (16000 * 12))
+        files = {"files": ("take.wav", sample, "audio/wav")}
+        clipped = wav_bytes(b"\xff\x7f" * (16000 * 12))
+        with tempfile.TemporaryDirectory() as directory:
+            store = EnrollmentStore(directory, REDIMNET2)
+            enrollment = EnrollmentService(backend, store, 1.5)
+
+            async def voiced(pcm):
+                return pcm[pcm > .1]
+
+            enrollment.voiced = voiced
+            self.client.app.state.model.identity = IdentityService(backend, store, threshold=.5, margin=.05, enrollment=enrollment)
+            draft = self.client.post("/v1/speakers/enrollment-preview", files=files)
+            self.assertEqual(draft.json()["speech_seconds"], 12)
+            created = self.client.post("/v1/speakers/enroll", files=[*files.items(), ("files", ("clipped.wav", clipped, "audio/wav"))],
+                                       data={"speaker_id": "alice", "microphone": "desk"})
+            self.assertEqual(created.status_code, 201)
+            self.assertIn("clipped_audio", created.json()["warnings"])
+            records = self.client.get("/v1/speakers/alice/recordings").json()["data"]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["microphone"], "desk")
+            self.assertEqual(self.client.post("/v1/speakers/alice/rebuild").status_code, 200)
+            removed = self.client.delete("/v1/speakers/alice/recordings/" + records[0]["recording_id"])
+            self.assertEqual(removed.json()["compatibility"], "re_enrollment_required")
+
     def test_speaker_enrollment_privacy_duplicate_verify_and_delete(self):
         loud_audio = wav_bytes((1000).to_bytes(2, "little", signed=True) * 32000)
         with tempfile.TemporaryDirectory() as directory:
-            service = IdentityService(FakeEmbedding(), SpeakerStore(directory), threshold=None, margin=None)
+            backend = FakeEmbedding()
+            store = EnrollmentStore(directory, CAMPP)
+            service = IdentityService(backend, store, threshold=None, margin=None,
+                                      enrollment=EnrollmentService(backend, store, 1.5))
             self.client.app.state.model.identity = service
             files = [("files", ("a.wav", loud_audio, "audio/wav"))]
             created = self.client.post("/v1/speakers/enroll", data={"speaker_id": "alice", "display_name": "Alice"}, files=files)

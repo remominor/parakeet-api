@@ -21,9 +21,16 @@
     <h3>Speaker Enrollment</h3>
     <div class="row"><label>Speaker ID <input id="speakerId" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" placeholder="remo"></label><label>Display name <input id="displayName" maxlength="200" placeholder="Remo"></label></div>
     <small>IDs use lowercase letters, numbers, underscores, or hyphens and cannot be overwritten.</small>
-    <p><input id="enrollFiles" type="file" accept="audio/*" multiple> <button id="enrollRecord">Record enrollment sample</button> <button id="enroll" disabled>Enroll speaker</button></p>
+    <div id="guidedEnrollment" class="hidden">
+      <p>Speak as you would when talking to the assistant. Try another microphone position or distance on your next take.</p>
+      <p id="enrollPrompt"></p>
+      <label>Accepted speech <progress id="enrollProgress" value="0" max="45"></progress></label>
+      <span id="enrollSpeech" role="status">0 / 45 s</span>
+    </div>
+    <div class="row"><label>Microphone <input id="enrollMicrophone" maxlength="200"></label><label>Location <input id="enrollLocation" maxlength="200"></label><label>Position <input id="enrollPosition" maxlength="200"></label><label>Session <input id="enrollSession" maxlength="200"></label></div>
+    <p><input id="enrollFiles" type="file" accept="audio/*" multiple> <button id="enrollRecord">Record enrollment sample</button> <button id="enroll" disabled>Enroll speaker</button> <button id="appendEnrollment" disabled>Save takes to selected profile</button></p>
     <h3>Enrollment samples</h3><div id="samples" class="muted">No samples selected.</div><p id="enrollStatus" class="status"></p>
-    <h3>Enrolled speakers</h3><div id="speakers" class="muted">Loading…</div>
+    <h3>Enrolled speakers</h3><div id="speakers" class="muted">Loading…</div><div id="recordingDetails" class="hidden"></div>
     <div id="verifyPanel"><h3>Verification</h3><div class="row"><label>Speaker <select id="verifySpeaker"><option value="">Identify against all speakers</option></select></label><input id="verifyFile" type="file" accept="audio/*"><button id="verifyRecord">Record verification clip</button><button id="verify" disabled>Verify</button></div><audio id="verifyAudio" controls></audio><p id="verifyStatus" class="status"></p></div>
   </div>
 </section>
@@ -80,13 +87,181 @@ function stamp(n,comma){let ms=Math.round(n*1000),h=Math.floor(ms/3600000);ms%=3
 function subtitle(kind){let output=kind==='vtt'?'WEBVTT\n\n':'';for(let[i,item]of(result.segments||[]).entries())output+=(kind==='srt'?i+1+'\n':'')+stamp(item.start,kind==='srt')+' --> '+stamp(item.end,kind==='srt')+'\n'+item.text+'\n\n';return output}
 document.querySelectorAll('[data-export]').forEach(button=>button.onclick=()=>{if(!result)return;let kind=button.dataset.export,content=kind==='txt'?result.text:kind==='json'?JSON.stringify(result,null,2):subtitle(kind),anchor=document.createElement('a');anchor.href=objectUrl(new Blob([content],{type:'text/plain'}));anchor.download='transcript.'+kind;anchor.click()});
 
-function renderSamples(){let root=$('samples');root.replaceChildren();if(!enrollmentSamples.length){root.textContent='No samples selected.';$('enroll').disabled=true;return}$('enroll').disabled=false;enrollmentSamples.forEach((sample,index)=>{let row=document.createElement('div');row.className='sample';let name=document.createElement('span');name.textContent=`${index+1}. ${sample.name}`;let audio=document.createElement('audio');audio.controls=true;audio.src=objectUrl(sample);let remove=document.createElement('button');remove.textContent='Remove';remove.onclick=()=>{enrollmentSamples.splice(index,1);renderSamples()};row.append(name,audio,remove);root.append(row)})}
-$('enrollFiles').onchange=e=>{enrollmentSamples.push(...e.target.files);e.target.value='';renderSamples()};$('enrollRecord').onclick=()=>toggleRecorder($('enrollRecord'),sample=>{enrollmentSamples.push(sample);renderSamples()},'enrollment');
-$('enroll').onclick=async()=>{let id=$('speakerId').value.trim();if(!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)){show($('enrollStatus'),'Speaker ID must use lowercase letters, numbers, underscores, or hyphens.','error');return}let form=new FormData;form.append('speaker_id',id);if($('displayName').value.trim())form.append('display_name',$('displayName').value.trim());enrollmentSamples.forEach(sample=>form.append('files',sample,sample.name));show($('enrollStatus'),'Enrolling…');try{await api('/v1/speakers/enroll',{method:'POST',body:form});enrollmentSamples=[];renderSamples();show($('enrollStatus'),`Enrolled ${id}.`,'success');await loadSpeakers()}catch(error){show($('enrollStatus'),error.status===409?'Speaker already exists.':error.message,'error')}};
+const enrollmentPrompts = [
+  'Tell me what you did this morning, then ask me to set a timer.',
+  'Describe a room in your home, then ask me to turn on the lights.',
+  'Talk about something you plan to do tomorrow, then ask for the weather.',
+  'Describe a meal you like, then ask me to add something to your shopping list.',
+];
+let enrollmentTarget = null;
+let previewVersion = 0;
+const sampleUrls = [];
+const enrollmentPath = speaker => `/v1/speakers/${encodeURIComponent(speaker)}`;
+const enrollmentForm = () => {
+  const form = new FormData();
+  for (const sample of enrollmentSamples) form.append('files', sample, sample.name);
+  for (const key of ['Microphone', 'Location', 'Position', 'Session']) {
+    const value = $('enroll' + key).value.trim();
+    if (value) form.append(key.toLowerCase(), value);
+  }
+  return form;
+};
+
+async function updateEnrollmentProgress() {
+  const version = ++previewVersion;
+  $('enrollPrompt').textContent = enrollmentPrompts[enrollmentSamples.length % enrollmentPrompts.length];
+  $('enroll').disabled = !enrollmentSamples.length;
+  $('appendEnrollment').disabled = !enrollmentSamples.length || !enrollmentTarget;
+  if (!capabilities.guided_speaker_enrollment || !enrollmentSamples.length) {
+    $('enrollProgress').value = 0;
+    $('enrollSpeech').textContent = '0 / 45 s';
+    return;
+  }
+  $('enroll').disabled = true;
+  $('enrollSpeech').textContent = 'Checking speech…';
+  try {
+    const response = await api('/v1/speakers/enrollment-preview', {method:'POST', body:enrollmentForm()});
+    const preview = await response.json();
+    if (version !== previewVersion) return;
+    const seconds = preview.speech_seconds;
+    const warnings = preview.recordings.flatMap(take => take.warnings || []);
+    $('enrollProgress').value = seconds;
+    $('enrollSpeech').textContent = `${seconds.toFixed(1)} / ${preview.target_seconds} s`;
+    $('enroll').disabled = seconds < preview.minimum_seconds;
+    if (warnings.includes('possible_other_speaker')) {
+      show($('enrollStatus'), 'Some speech sounded like another speaker and was excluded.');
+    } else if (warnings.includes('clipped_audio')) {
+      show($('enrollStatus'), 'A clipped take was excluded. Move farther from the microphone and try again.');
+    } else if (seconds < preview.minimum_seconds) {
+      show($('enrollStatus'), `Record at least ${preview.minimum_seconds} seconds of speech for a new profile.`);
+    } else if (seconds < preview.target_seconds) {
+      show($('enrollStatus'), 'You can save now. More speech from different positions may improve recognition.');
+    } else {
+      show($('enrollStatus'), 'Ready to save.', 'success');
+    }
+  } catch (error) {
+    if (version === previewVersion) {
+      $('enrollProgress').value = 0;
+      $('enrollSpeech').textContent = 'Speech check failed';
+      show($('enrollStatus'), error.message === 'inconsistent_reference' ? 'The first takes do not sound like one speaker. Replace them with a quiet recording of one voice.' : error.message, 'error');
+    }
+  }
+}
+
+function renderSamples() {
+  const root = $('samples');
+  root.replaceChildren();
+  while (sampleUrls.length) URL.revokeObjectURL(sampleUrls.pop());
+  if (!enrollmentSamples.length) root.textContent = 'No samples selected.';
+  enrollmentSamples.forEach((sample, index) => {
+    const row = document.createElement('div');
+    row.className = 'sample';
+    const name = document.createElement('span');
+    name.textContent = sample.name;
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.src = objectUrl(sample);
+    sampleUrls.push(audio.src);
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.onclick = () => { enrollmentSamples.splice(index, 1); renderSamples(); };
+    row.append(name, audio, remove);
+    root.append(row);
+  });
+  updateEnrollmentProgress();
+}
+
+$('enrollFiles').onchange = e => { enrollmentSamples.push(...e.target.files); e.target.value = ''; renderSamples(); };
+$('enrollRecord').onclick = () => toggleRecorder($('enrollRecord'), sample => { enrollmentSamples.push(sample); renderSamples(); }, 'enrollment');
+
+async function saveEnrollment(append) {
+  const speaker = append ? enrollmentTarget : $('speakerId').value.trim();
+  if (!speaker || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(speaker)) {
+    show($('enrollStatus'), 'Speaker ID must use lowercase letters, numbers, underscores, or hyphens.', 'error');
+    return;
+  }
+  const form = enrollmentForm();
+  form.append('speaker_id', speaker);
+  form.append('display_name', $('displayName').value.trim());
+  $('enroll').disabled = $('appendEnrollment').disabled = true;
+  show($('enrollStatus'), 'Saving enrollment…');
+  try {
+    const response = await api(append ? enrollmentPath(speaker) + '/recordings' : '/v1/speakers/enroll', {method:'POST', body:form});
+    const profile = await response.json();
+    enrollmentSamples = [];
+    renderSamples();
+    show($('enrollStatus'), `Saved ${speaker}.${profile.warnings?.includes('short_enrollment') ? ' A longer recording may improve recognition.' : ''}`, 'success');
+    await loadSpeakers();
+    if (append) await showRecordings(speaker);
+  } catch (error) {
+    $('enroll').disabled = false;
+    $('appendEnrollment').disabled = !enrollmentTarget;
+    show($('enrollStatus'), error.status === 409 && !append ? 'Speaker already exists.' : error.message, 'error');
+  }
+}
+$('enroll').onclick = () => saveEnrollment(false);
+$('appendEnrollment').onclick = () => saveEnrollment(true);
+
+async function showRecordings(speaker) {
+  enrollmentTarget = speaker;
+  $('appendEnrollment').disabled = !enrollmentSamples.length;
+  const area = $('recordingDetails');
+  area.classList.remove('hidden');
+  const title = document.createElement('h4');
+  title.textContent = `Recordings for ${speaker}`;
+  const rebuild = document.createElement('button');
+  rebuild.textContent = 'Rebuild profile';
+  rebuild.onclick = async () => {
+    try {
+      await api(enrollmentPath(speaker) + '/rebuild', {method:'POST'});
+      show($('enrollStatus'), `Rebuilt the profile for ${speaker}.`, 'success');
+      await loadSpeakers();
+    } catch (error) {
+      show($('enrollStatus'), error.message, 'error');
+    }
+  };
+  area.replaceChildren(title, rebuild);
+  try {
+    const response = await api(enrollmentPath(speaker) + '/recordings');
+    const {data} = await response.json();
+    if (speaker !== enrollmentTarget) return;
+    if (!data.length) area.append(document.createTextNode(' No saved recordings.'));
+    for (const recording of data) {
+      const row = document.createElement('div');
+      row.className = 'sample';
+      const label = document.createElement('span');
+      const seconds = recording.speech_seconds == null ? '' : `${recording.speech_seconds} s of speech`;
+      label.textContent = [recording.filename, seconds, recording.microphone, recording.location, recording.position, recording.session, ...(recording.warnings || [])].filter(Boolean).join(' · ');
+      const remove = document.createElement('button');
+      remove.textContent = 'Remove recording';
+      remove.onclick = async () => {
+        if (!confirm(`Remove "${recording.filename}" and update the speaker profile?`)) return;
+        try {
+          await api(enrollmentPath(speaker) + '/recordings/' + recording.recording_id, {method:'DELETE'});
+          await loadSpeakers();
+          await showRecordings(speaker);
+        } catch (error) {
+          show($('enrollStatus'), error.message, 'error');
+        }
+      };
+      row.append(label, remove);
+      area.append(row);
+    }
+  } catch (error) {
+    if (speaker === enrollmentTarget) show($('enrollStatus'), error.message, 'error');
+  }
+}
 
 async function loadSpeakers(){let root=$('speakers'),select=$('verifySpeaker');try{let response=await api('/v1/speakers'),body=await response.json();root.replaceChildren();select.replaceChildren(new Option('Identify against all speakers',''));if(!body.data.length)root.textContent='No enrolled speakers.';
-  for(let speaker of body.data){select.add(new Option(`${speaker.display_name||speaker.speaker_id} (${speaker.speaker_id})`,speaker.speaker_id));let card=document.createElement('div');card.className='speaker-card';let text=document.createElement('span');text.textContent=`${speaker.display_name||speaker.speaker_id} · ID: ${speaker.speaker_id} · Samples: ${speaker.sample_count} · ${speaker.compatibility}`;let actions=document.createElement('span'),verify=document.createElement('button'),remove=document.createElement('button');verify.textContent='Verify';verify.onclick=()=>{$('verifySpeaker').value=speaker.speaker_id;$('verifyPanel').scrollIntoView({behavior:'smooth'})};remove.textContent='Delete';remove.className='danger';remove.onclick=()=>deleteSpeaker(speaker);actions.append(verify,remove);card.append(text,actions);root.append(card)}}catch(error){root.textContent=error.message;root.className='error'}}
-async function deleteSpeaker(speaker){if(!confirm(`Delete speaker "${speaker.display_name||speaker.speaker_id}" (${speaker.speaker_id})?`))return;try{await api(`/v1/speakers/${encodeURIComponent(speaker.speaker_id)}`,{method:'DELETE'});await loadSpeakers()}catch(error){show($('verifyStatus'),error.message,'error')}}
+  for(let speaker of body.data){select.add(new Option(`${speaker.display_name||speaker.speaker_id} (${speaker.speaker_id})`,speaker.speaker_id));let card=document.createElement('div');card.className='speaker-card';let text=document.createElement('span');text.textContent=`${speaker.display_name||speaker.speaker_id} · ID: ${speaker.speaker_id} · Samples: ${speaker.sample_count} · ${speaker.compatibility}`;let actions=document.createElement('span'),verify=document.createElement('button'),remove=document.createElement('button'),recordings=document.createElement('button');verify.textContent='Verify';verify.onclick=()=>{$('verifySpeaker').value=speaker.speaker_id;$('verifyPanel').scrollIntoView({behavior:'smooth'})};remove.textContent='Delete';remove.className='danger';remove.onclick=()=>deleteSpeaker(speaker);recordings.textContent='Recordings';recordings.onclick=()=>showRecordings(speaker.speaker_id);actions.append(verify,recordings,remove);card.append(text,actions);root.append(card)}}catch(error){root.textContent=error.message;root.className='error'}}
+async function deleteSpeaker(speaker){
+  if(!confirm(`Delete speaker "${speaker.display_name||speaker.speaker_id}" (${speaker.speaker_id})?`))return;
+  try{
+    await api(enrollmentPath(speaker.speaker_id),{method:'DELETE'});
+    if(enrollmentTarget===speaker.speaker_id){enrollmentTarget=null;$('recordingDetails').classList.add('hidden');$('appendEnrollment').disabled=true}
+    await loadSpeakers();
+  }catch(error){show($('verifyStatus'),error.message,'error')}
+}
 function setVerifyFile(selected){if(!selected)return;verifyFile=selected;$('verifyAudio').src=objectUrl(selected);$('verify').disabled=false;show($('verifyStatus'),selected.name)}
 $('verifyFile').onchange=e=>setVerifyFile(e.target.files[0]);$('verifyRecord').onclick=()=>toggleRecorder($('verifyRecord'),setVerifyFile,'verification');
 $('verify').onclick=async()=>{if(!verifyFile)return;let form=new FormData;form.append('file',verifyFile,verifyFile.name);if($('verifySpeaker').value)form.append('speaker_id',$('verifySpeaker').value);show($('verifyStatus'),'Verifying…');try{let response=await api('/v1/speakers/verify',{method:'POST',body:form}),body=await response.json(),name=body.display_name||body.candidate_display_name,id=body.speaker_id||body.candidate_speaker_id,score=body.score??body.candidate_score;show($('verifyStatus'),`Status: ${body.status}${name?` · ${name}`:''}${id?` · ${id}`:''}${score!=null?` · Score: ${Number(score).toFixed(3)}`:''}`,body.status==='known'?'success':'')}catch(error){show($('verifyStatus'),error.message,'error')}};
@@ -157,6 +332,6 @@ comparisonButton.onclick = async () => {
   }
 };
 
-async function loadCapabilities(){try{let response=await api('/info'),body=await response.json();capabilities=body.capabilities||{};$('comparisonPanel').classList.toggle('hidden',!capabilities.speaker_comparison);show($('server'),`${body.model} · ${body.engine}`);let options=$('context').options;options[1].disabled=!capabilities.diarization;options[2].disabled=!capabilities.diarization||!capabilities.speaker_identification;if(options[$('context').selectedIndex].disabled)$('context').value='none';$('identityDisabled').classList.toggle('hidden',!!capabilities.speaker_enrollment);$('identityControls').classList.toggle('hidden',!capabilities.speaker_enrollment);if(capabilities.speaker_enrollment)await loadSpeakers()}catch(error){show($('server'),error.status===401?'Enter a valid API key, then refresh.':error.message,'error')}}
+async function loadCapabilities(){try{let response=await api('/info'),body=await response.json();capabilities=body.capabilities||{};$('comparisonPanel').classList.toggle('hidden',!capabilities.speaker_comparison);show($('server'),`${body.model} · ${body.engine}`);let options=$('context').options;options[1].disabled=!capabilities.diarization;options[2].disabled=!capabilities.diarization||!capabilities.speaker_identification;if(options[$('context').selectedIndex].disabled)$('context').value='none';$('identityDisabled').classList.toggle('hidden',!!capabilities.speaker_enrollment);$('identityControls').classList.toggle('hidden',!capabilities.speaker_enrollment);$('guidedEnrollment').classList.toggle('hidden',!capabilities.guided_speaker_enrollment);updateEnrollmentProgress();if(capabilities.speaker_enrollment)await loadSpeakers()}catch(error){show($('server'),error.status===401?'Enter a valid API key, then refresh.':error.message,'error')}}
 $('refresh').onclick=loadCapabilities;loadCapabilities();renderSamples();
 </script></body></html>

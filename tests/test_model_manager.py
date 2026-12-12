@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import tempfile
 import threading
 import unittest
@@ -160,7 +161,7 @@ class ModelManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_unusable_speaker_store_degrades_identity_without_blocking_asr(self):
         asr, embedding = ControlledBackend(), FakeEmbedding()
         manager = ModelManager(config(self.root, identity=True), asr_factory=lambda *_a, **_k: asr, embedding_factory=lambda *_a, **_k: embedding)
-        with patch("gateway.manager.SpeakerStore", side_effect=RuntimeError("speaker store /data/speakers is not writable by uid 10001; fix volume ownership to 10001:10001")):
+        with patch("gateway.manager.EnrollmentStore", side_effect=RuntimeError("speaker store /data/speakers is not writable by uid 10001; fix volume ownership to 10001:10001")):
             await manager.request_load(); await manager.load_task
         self.assertEqual(manager.state, "loaded")
         self.assertIs(manager.asr, asr)
@@ -177,6 +178,29 @@ class ModelManagerTests(unittest.IsolatedAsyncioTestCase):
         await manager.request_unload(); await manager.unload_task; await manager.request_load(); await manager.load_task
         self.assertIs(manager.embedding, resident); self.assertEqual(len(embeddings), 1); self.assertEqual(manager.components["identity"]["status"], "ready")
         await manager.shutdown(); self.assertEqual(resident.closed, 1)
+
+    async def test_unavailable_redimnet2_uses_opt_in_campp_fallback(self):
+        def missing(*_args, **_kwargs):
+            raise FileNotFoundError("B3 checkpoint unavailable")
+
+        for fallback in (False, True):
+            settings = dataclasses.replace(config(self.root, identity=True), identity_backend="redimnet2",
+                                           identity_fallback_campp=fallback, identity_threshold=.76)
+            manager = ModelManager(settings, asr_factory=lambda *_a, **_k: ControlledBackend(),
+                                   redimnet2_factory=missing, embedding_factory=lambda *_a, **_k: FakeEmbedding())
+            await manager.request_load()
+            await manager.load_task
+            self.assertTrue(await manager.is_loaded())
+            status = manager.components["identity"]
+            self.assertEqual(status["requested_backend"], "redimnet2")
+            if fallback:
+                self.assertEqual(status["active_backend"], "campp")
+                self.assertEqual(manager.identity.threshold, .76)
+                self.assertIn("B3 checkpoint unavailable", status["fallback_reason"])
+            else:
+                self.assertIsNone(status["active_backend"])
+                self.assertIsNone(manager.identity)
+            await manager.shutdown()
 
 
 if __name__ == "__main__": unittest.main()

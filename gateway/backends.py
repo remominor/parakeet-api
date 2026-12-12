@@ -88,6 +88,18 @@ class DiarizationBackend(Protocol):
 
 
 @dataclass(frozen=True)
+class EmbeddingSpec:
+    key: str
+    checksum: str
+    preprocessing: str
+    dimension: int
+
+    @property
+    def namespace(self) -> str:
+        return f"{self.key}:{self.checksum}:{self.preprocessing}:{self.dimension}"
+
+
+@dataclass(frozen=True)
 class SpeakerModelMetadata:
     model: str
     model_id: str
@@ -98,6 +110,7 @@ class SpeakerModelMetadata:
 
 
 class SpeakerEmbeddingBackend(Protocol):
+    spec: EmbeddingSpec
     dimension: int
     metadata: SpeakerModelMetadata
 

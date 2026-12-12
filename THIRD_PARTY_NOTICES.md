@@ -15,3 +15,9 @@ The WebSocket endpoint bundles `silero_vad.onnx` from
 [snakers4/silero-vad](https://github.com/snakers4/silero-vad), version 6.2.1.
 The model is used only for CPU voice activity detection; it does not perform
 speech recognition. See that project's MIT license for its terms.
+
+The optional ReDimNet2 B3 multilingual ONNX checkpoint uses weights from
+[PalabraAI/ReDimNet2](https://github.com/PalabraAI/redimnet2). It is the
+`vb2+vox2+cnc2_v0` large-margin export distributed by Ground Control at
+revision `ad95dd18b4cd11a773603199ee4ac59839387189`.
+[MIT license and copyright notice](https://github.com/jxlarrea/kiosk-satellite-ground-control/blob/ad95dd18b4cd11a773603199ee4ac59839387189/models/redimnet2_b3_multi.LICENSE.md)

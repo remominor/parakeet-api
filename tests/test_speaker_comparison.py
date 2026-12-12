@@ -1,7 +1,7 @@
 import asyncio
 import dataclasses
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 from fastapi import HTTPException
@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from gateway.audio import DecodedAudio, SAMPLE_RATE, wav_bytes
 from gateway.backends import SpeakerModelMetadata
 from gateway.manager import MAX_ACTIVE_SPEAKER_COMPARISONS, ModelManager
-from gateway.speakers import CampPlusONNX, IdentityService
+from gateway.speakers import CampPlusONNX, IdentityService, ReDimNet2ONNX
 
 
 def wave(amplitude, seconds=2):
@@ -93,6 +93,39 @@ class ComparisonRoutes(unittest.TestCase):
         self.assertEqual(result["embedding_dimension"], 256)
         self.assertEqual(result["reference_duration"], 22)
         self.assertEqual(result["reference_processed_seconds"], 15)
+
+    def test_redimnet2_uses_active_metadata_and_caps_voiced_audio(self):
+        self.backend.spec = ReDimNet2ONNX.spec
+        self.backend.metadata = ReDimNet2ONNX.metadata
+
+        async def embed(pcm):
+            self.assertLessEqual(len(pcm), 4 * SAMPLE_RATE)
+            return np.ones(ReDimNet2ONNX.dimension, dtype=np.float32)
+
+        self.backend.embed = embed
+        enrollment = Mock(voiced=AsyncMock(side_effect=lambda pcm: pcm[::2]))
+        self.manager.identity = IdentityService(self.backend, self.store, threshold=.5, margin=.05, enrollment=enrollment)
+        self.uploads = {"reference": wave(5000, 10), "comparison": wave(5000, 3)}
+        response = self.compare()
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        for field, value in dataclasses.asdict(ReDimNet2ONNX.metadata).items():
+            self.assertEqual(result[field], value)
+        self.assertEqual(result["audio_selection"], "silero-vad-speech-prefix-v1")
+        self.assertEqual(result["reference_processed_seconds"], 4)
+        self.assertEqual(result["comparison_processed_seconds"], 1.5)
+        self.assertEqual(enrollment.voiced.await_count, 2)
+        self.assertEqual(self.store.mock_calls, [])
+
+    def test_fallback_comparison_reports_active_campp_metadata(self):
+        self.manager.config = dataclasses.replace(
+            self.manager.config, identity_backend="redimnet2", identity_fallback_campp=True,
+        )
+        self.manager.components["identity"] = {"status": "ready", "active_backend": "campp", "requested_backend": "redimnet2"}
+        response = self.compare()
+        self.assertEqual(response.status_code, 200)
+        for field, value in dataclasses.asdict(CampPlusONNX.metadata).items():
+            self.assertEqual(response.json()[field], value)
 
     def test_route_rejects_audio_beyond_decoded_duration_limit(self):
         self.uploads["comparison"] = wave(5000, 3)

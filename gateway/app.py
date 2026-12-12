@@ -28,9 +28,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 
 from .audio import SAMPLE_RATE as TARGET_RATE, AudioDurationLimitExceeded, DecodedAudio, decode_audio, pcm16_audio, wav_bytes
 from .backends import SpeakerSegment, TranscriptionResult
+from .early_identity import EarlyIdentification, reconcile_early
+from .enrollment import EnrollmentConflict, EnrollmentDecodeError, EnrollmentError, EnrollmentSnapshot, MIN_SECONDS, TARGET_SECONDS, new_recording
 from .fusion import attribute_words, interval_statistics
 from .manager import MAX_ACTIVE_SPEAKER_COMPARISONS, ModelManager, StackConfig
-from .speakers import InsufficientComparisonAudio, SPEAKER_ID_RE, match_embedding
+from .speakers import InsufficientComparisonAudio, REDIMNET2, SPEAKER_ID_RE
 from .vad import StreamingVad, VadEvent
 
 logging.basicConfig(level=os.getenv("PARAKEET_LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -409,7 +411,8 @@ async def info(request: Request, authorization: str | None = Header(None), x_api
         getattr(manager, "diarizer", None) is not None
         and getattr(manager, "components", {}).get("diarization", {}).get("status") == "ready"
     )
-    return {"service": "parakeet-api", "version": VERSION, "model": manager.model_id, "engine": "transcribe.cpp", "engine_version": TRANSCRIBE_CPP_VERSION, "engine_commit": TRANSCRIBE_CPP_COMMIT, "native": native, "language": ["en"], "uptime_seconds": round(time.monotonic() - request.app.state.started, 1), "confidence_semantics": "minimum native entropy-based token confidence per word", "capabilities": {"word_timestamps": True, "word_confidence": True, "segments": True, "srt": True, "vtt": True, "diarization": diarization_ready, "diarization_max_speakers": 4, "speaker_enrollment": identity_ready, "speaker_identification": identity_ready, "speaker_comparison": getattr(manager, "speaker_comparison_ready", False), "stateful_diarization_sessions": diarization_ready, "websocket_turn_endpointing": True, "realtime_transcription": True, "stateful_websocket_diarization": False, "partial_transcription": False, "translation": False, "prompt": False, "temperature_sampling": False}, "limits": {"max_upload_mb": SETTINGS.limit // 1048576, "speaker_comparison_max_audio_seconds": MAX_COMPARISON_AUDIO_SECONDS, "speaker_comparison_max_active": MAX_ACTIVE_SPEAKER_COMPARISONS, "websocket_max_frame_bytes": SETTINGS.ws_max_frame_bytes, "websocket_max_utterance_ms": SETTINGS.ws_max_utterance_ms, "websocket_completed_turn_queue": 2, "speaker_session_ttl_seconds": STACK_CONFIG.speaker_session_ttl_seconds, "speaker_session_max": STACK_CONFIG.speaker_session_max}}
+    b3_ready = identity_ready and getattr(manager.identity, "spec", None) == REDIMNET2
+    return {"service": "parakeet-api", "version": VERSION, "model": manager.model_id, "engine": "transcribe.cpp", "engine_version": TRANSCRIBE_CPP_VERSION, "engine_commit": TRANSCRIBE_CPP_COMMIT, "native": native, "language": ["en"], "uptime_seconds": round(time.monotonic() - request.app.state.started, 1), "confidence_semantics": "minimum native entropy-based token confidence per word", "capabilities": {"word_timestamps": True, "word_confidence": True, "segments": True, "srt": True, "vtt": True, "diarization": diarization_ready, "diarization_max_speakers": 4, "speaker_enrollment": identity_ready, "guided_speaker_enrollment": b3_ready, "early_speaker_identification": b3_ready, "speaker_identification": identity_ready, "speaker_comparison": getattr(manager, "speaker_comparison_ready", False), "stateful_diarization_sessions": diarization_ready, "websocket_turn_endpointing": True, "realtime_transcription": True, "stateful_websocket_diarization": diarization_ready, "partial_transcription": False, "translation": False, "prompt": False, "temperature_sampling": False}, "limits": {"max_upload_mb": SETTINGS.limit // 1048576, "speaker_comparison_max_audio_seconds": MAX_COMPARISON_AUDIO_SECONDS, "speaker_comparison_max_active": MAX_ACTIVE_SPEAKER_COMPARISONS, "websocket_max_frame_bytes": SETTINGS.ws_max_frame_bytes, "websocket_max_utterance_ms": SETTINGS.ws_max_utterance_ms, "websocket_completed_turn_queue": 2, "speaker_session_ttl_seconds": STACK_CONFIG.speaker_session_ttl_seconds, "speaker_session_max": STACK_CONFIG.speaker_session_max}}
 
 
 @app.get("/metrics")
@@ -450,7 +453,7 @@ def _semantic_statistics(statistics: dict, labels: dict[str, str]) -> dict:
     return output
 
 
-async def diarize_audio(manager: ModelManager, decoded: DecodedAudio, *, identify: bool, session_id: str | None = None) -> dict:
+async def diarize_audio(manager: ModelManager, decoded: DecodedAudio, *, identify: bool, session_id: str | None = None, early: EarlyIdentification | None = None) -> dict:
     if manager.diarizer is None: raise HTTPException(503, "diarization_unavailable")
     STATS.diarization_total += 1; started = time.perf_counter()
     diarization_elapsed = 0.0; identity_elapsed = 0.0
@@ -477,6 +480,8 @@ async def diarize_audio(manager: ModelManager, decoded: DecodedAudio, *, identif
             get_bindings = getattr(manager.diarizer, "get_identity_bindings", None)
             if callable(get_bindings): bindings = await get_bindings(session_id)
     raw_statistics = interval_statistics(diarization)
+    if early is not None and early.result is not None:
+        bindings.update(reconcile_early(early.result, diarization, identities, bindings))
     speaker_status, labels = _semantic_diarization_response(diarization, identities, bindings, identify)
     body = {"segments": [item.as_dict() for item in diarization], "statistics": _semantic_statistics(raw_statistics, labels), "speaker_status": speaker_status, "components": {"diarization": "ready", "identity": identity_component}, "timings": {"diarization_ms": round(diarization_elapsed, 1), "identity_ms": round(identity_elapsed, 1)}}
     if session_id is not None: body["speaker_session_id"] = session_id
@@ -484,12 +489,12 @@ async def diarize_audio(manager: ModelManager, decoded: DecodedAudio, *, identif
     return body
 
 
-async def add_speech_context(manager: ModelManager, result: dict, decoded: DecodedAudio, mode: str, session_id: str | None = None) -> None:
+async def add_speech_context(manager: ModelManager, result: dict, decoded: DecodedAudio, mode: str, session_id: str | None = None, *, early: EarlyIdentification | None = None) -> None:
     started = time.perf_counter(); errors: list[dict] = []
     context: dict[str, Any] = {"requested": mode, "status": "complete", "segments": [], "speakers": [], "speaker_status": {}, "statistics": interval_statistics([]), "components": {"asr": "ready", "diarization": "unavailable", "identity": "not_requested"}, "timings": {"diarization_ms": 0.0, "identity_ms": 0.0}, "errors": errors}
     if session_id is not None: context["speaker_session_id"] = session_id
     try:
-        detail = await diarize_audio(manager, decoded, identify=mode == "full", session_id=session_id)
+        detail = await diarize_audio(manager, decoded, identify=mode == "full", session_id=session_id, early=early)
         diarization = [SpeakerSegment(item["start"], item["end"], item.get("speaker_slot", item["speaker"]), item.get("confidence"), speaker_slot=item.get("speaker_slot")) for item in detail["segments"]]
         from .backends import Word
         normalized = [Word(str(item.get("word", "")), float(item.get("start", 0)), float(item.get("end", 0)), item.get("confidence", item.get("conf"))) for item in result.get("words", [])]
@@ -565,32 +570,150 @@ def require_identity(request: Request):
     return service
 
 
-@app.post("/v1/speakers/enroll", status_code=201)
-async def enroll_speaker(request: Request, speaker_id: str = Form(...), display_name: str | None = Form(None), files: list[UploadFile] = File(...), authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
-    auth(authorization, x_api_key); service = require_identity(request)
-    if not SPEAKER_ID_RE.fullmatch(speaker_id): raise HTTPException(422, "speaker_id must match [a-z0-9][a-z0-9_-]{0,63}")
-    if service.store.exists(speaker_id): raise HTTPException(409, "speaker_id already exists")
-    embeddings = []
-    for upload in files:
+def enrollment_service(request: Request):
+    identity = require_identity(request)
+    component = getattr(request.app.state.model, "components", {}).get("identity", {})
+    if identity.enrollment is None or component.get("fallback_reason"):
+        raise HTTPException(503, "requested_enrollment_backend_unavailable")
+    return identity.enrollment
+
+
+async def enrollment_uploads(uploads: list[UploadFile], **metadata):
+    if not uploads or len(uploads) > 24:
+        raise HTTPException(422, "provide one to 24 recordings")
+    if any(len(value) > 200 for value in metadata.values()):
+        raise HTTPException(422, "recording labels must be 200 characters or fewer")
+    recordings = []
+    total = 0
+    for upload in uploads:
         data = await read_upload(upload)
-        try: decoded = await asyncio.to_thread(decode_audio, data)
-        except Exception as exc: raise HTTPException(400, f"could not decode enrollment audio: {exc}") from exc
-        if decoded.duration < STACK_CONFIG.identity_minimum_audio or float(np.sqrt(np.mean(np.square(decoded.pcm)))) < 1e-4: raise HTTPException(422, "insufficient_audio")
-        embeddings.append(await service.backend.embed(decoded.pcm[:15 * TARGET_RATE]))
-    try: record = service.store.create(speaker_id, display_name, embeddings)
-    except FileExistsError: raise HTTPException(409, "speaker_id already exists") from None
-    return record.public()
+        total += len(data)
+        if total > SETTINGS.limit:
+            raise HTTPException(413, "combined enrollment upload exceeds the configured upload limit")
+        recordings.append(new_recording(data, upload.filename, metadata))
+    return recordings
+
+
+async def save_enrollment(service, snapshot, *, removed: str | None = None, allow_empty: bool = False):
+    warnings = set()
+    try:
+        try:
+            embedding, count, seconds = await service.profile(snapshot)
+        except EnrollmentError:
+            if removed is None:
+                raise
+            embedding, count, seconds = None, 0, 0.0
+        if embedding is None and not allow_empty:
+            raise EnrollmentError("insufficient_speech" if snapshot.recordings else "re_enrollment_required")
+        if service.store.spec == REDIMNET2:
+            warnings.update(warning for item in snapshot.recordings for warning in item.metadata.get("warnings", []))
+            new_takes = [item for item in snapshot.recordings if not item.persisted]
+            accepted_takes = [item for item in new_takes if item.accepted is not None and len(item.accepted)]
+            if new_takes and not accepted_takes:
+                raise EnrollmentError("no_usable_new_recordings")
+            snapshot.recordings = [item for item in snapshot.recordings if item.persisted] + accepted_takes
+        record = await asyncio.to_thread(service.store.publish, snapshot, embedding, count, removed=removed)
+    except EnrollmentError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except EnrollmentConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except EnrollmentDecodeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    response = record.public()
+    if service.store.spec == REDIMNET2:
+        response["speech_seconds"] = round(seconds, 3)
+        if seconds < TARGET_SECONDS:
+            warnings.add("short_enrollment")
+        response["warnings"] = sorted(warnings)
+    return response
+
+
+@app.post("/v1/speakers/enroll", status_code=201)
+async def enroll_speaker(request: Request, speaker_id: str = Form(...), display_name: str | None = Form(None), files: list[UploadFile] = File(...), microphone: str = Form(""), location: str = Form(""), position: str = Form(""), session: str = Form(""), authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
+    auth(authorization, x_api_key)
+    service = enrollment_service(request)
+    if not SPEAKER_ID_RE.fullmatch(speaker_id):
+        raise HTTPException(422, "speaker_id must match [a-z0-9][a-z0-9_-]{0,63}")
+    try:
+        snapshot = await asyncio.to_thread(service.store.snapshot, speaker_id, create=True, name=display_name)
+    except FileExistsError:
+        raise HTTPException(409, "speaker_id already exists") from None
+    snapshot.recordings.extend(await enrollment_uploads(files, microphone=microphone, location=location, position=position, session=session))
+    return await save_enrollment(service, snapshot)
+
+
+@app.post("/v1/speakers/enrollment-preview")
+async def preview_enrollment(request: Request, files: list[UploadFile] = File(...), authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
+    auth(authorization, x_api_key)
+    service = enrollment_service(request)
+    if service.store.spec != REDIMNET2:
+        raise HTTPException(409, "guided_preview_requires_redimnet2")
+    snapshot = EnrollmentSnapshot("", None, "", 0, await enrollment_uploads(files))
+    try:
+        await service.prepare(snapshot)
+    except EnrollmentError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except EnrollmentDecodeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    recordings = [item.metadata for item in snapshot.recordings]
+    return {"speech_seconds": round(sum(item.get("speech_seconds", 0) for item in recordings), 3),
+            "target_seconds": TARGET_SECONDS, "minimum_seconds": MIN_SECONDS, "recordings": recordings}
+
+
+async def enrollment_snapshot(service, speaker_id: str):
+    try:
+        return await asyncio.to_thread(service.store.snapshot, speaker_id)
+    except (KeyError, ValueError):
+        raise HTTPException(404, "speaker not found") from None
+
+
+@app.get("/v1/speakers/{speaker_id}/recordings")
+async def list_enrollment_recordings(request: Request, speaker_id: str, authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
+    auth(authorization, x_api_key)
+    service = enrollment_service(request)
+    try:
+        return {"data": await asyncio.to_thread(service.store.recordings, speaker_id)}
+    except (KeyError, ValueError):
+        raise HTTPException(404, "speaker not found") from None
+
+
+@app.post("/v1/speakers/{speaker_id}/recordings", status_code=201)
+async def append_enrollment_recordings(request: Request, speaker_id: str, files: list[UploadFile] = File(...), microphone: str = Form(""), location: str = Form(""), position: str = Form(""), session: str = Form(""), authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
+    auth(authorization, x_api_key)
+    service = enrollment_service(request)
+    snapshot = await enrollment_snapshot(service, speaker_id)
+    snapshot.recordings.extend(await enrollment_uploads(files, microphone=microphone, location=location, position=position, session=session))
+    return await save_enrollment(service, snapshot)
+
+
+@app.delete("/v1/speakers/{speaker_id}/recordings/{recording_id}")
+async def remove_enrollment_recording(request: Request, speaker_id: str, recording_id: str, authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
+    auth(authorization, x_api_key)
+    service = enrollment_service(request)
+    snapshot = await enrollment_snapshot(service, speaker_id)
+    remaining = [item for item in snapshot.recordings if item.recording_id != recording_id]
+    if len(remaining) == len(snapshot.recordings):
+        raise HTTPException(404, "recording not found")
+    snapshot.recordings = remaining
+    return await save_enrollment(service, snapshot, removed=recording_id, allow_empty=True)
+
+
+@app.post("/v1/speakers/{speaker_id}/rebuild")
+async def rebuild_enrollment(request: Request, speaker_id: str, authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
+    auth(authorization, x_api_key)
+    service = enrollment_service(request)
+    return await save_enrollment(service, await enrollment_snapshot(service, speaker_id))
 
 
 @app.get("/v1/speakers")
 async def list_speakers(request: Request, authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
-    auth(authorization, x_api_key); service = require_identity(request); return {"object": "list", "data": [record.public() for record in service.store.list()]}
+    auth(authorization, x_api_key); service = require_identity(request); return {"object": "list", "data": [record.public() for record in await asyncio.to_thread(service.store.list)]}
 
 
 @app.get("/v1/speakers/{speaker_id}")
 async def get_speaker(request: Request, speaker_id: str, authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
     auth(authorization, x_api_key); service = require_identity(request)
-    try: return service.store.get(speaker_id).public()
+    try: return (await asyncio.to_thread(service.store.get, speaker_id)).public()
     except (KeyError, ValueError): raise HTTPException(404, "speaker not found") from None
 
 
@@ -598,7 +721,7 @@ async def get_speaker(request: Request, speaker_id: str, authorization: str | No
 async def delete_speaker(request: Request, speaker_id: str, authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
     auth(authorization, x_api_key); service = require_identity(request)
     try:
-        if not service.store.delete(speaker_id): raise HTTPException(404, "speaker not found")
+        if not await asyncio.to_thread(service.store.delete, speaker_id): raise HTTPException(404, "speaker not found")
     except ValueError: raise HTTPException(404, "speaker not found") from None
     return Response(status_code=204)
 
@@ -606,14 +729,15 @@ async def delete_speaker(request: Request, speaker_id: str, authorization: str |
 @app.post("/v1/speakers/verify")
 async def verify_speaker(request: Request, file: UploadFile = File(...), speaker_id: str | None = Form(None), authorization: str | None = Header(None), x_api_key: str | None = Header(None, alias="X-API-Key")):
     auth(authorization, x_api_key); service = require_identity(request); decoded = await get_audio(file, None)
+    if speaker_id:
+        try:
+            await asyncio.to_thread(service.store.get, speaker_id)
+        except (KeyError, ValueError):
+            raise HTTPException(404, "speaker not found") from None
     pcm = await service.prepare_speaker_audio(decoded)
     if pcm is None:
         return {"status": "insufficient_audio"}
-    embedding = await service.backend.embed(pcm)
-    if speaker_id:
-        try: service.store.get(speaker_id)
-        except (KeyError, ValueError): raise HTTPException(404, "speaker not found") from None
-    return match_embedding(embedding, service.store.list(), threshold=service.threshold, margin=service.margin, target=speaker_id)
+    return await service.match_audio(pcm, target=speaker_id)
 
 
 async def read_comparison_upload(upload: UploadFile, field: str) -> bytes:
@@ -698,12 +822,20 @@ class CompletedTurn:
     start_ms: float
     end_ms: float
     item_id: str | None = None
+    early: EarlyIdentification | None = None
 
 
-async def run_turn_worker(app: FastAPI, queue: asyncio.Queue[CompletedTurn], emit, session_id: str):
+async def run_turn_worker(app: FastAPI, queue: asyncio.Queue[CompletedTurn], emit, session_id: str, *, speaker_session_id: str | None = None):
     while True:
         turn = await queue.get(); STATS.requests_total += 1; STATS.requests_active += 1; STATS.websocket_turns_total += 1; started = time.perf_counter()
-        try: result, engine_ms = await engine_transcribe(app, pcm16_audio(turn.audio), {"response_format": "verbose_json", "timestamp_granularities[]": ["word"]})
+        try:
+            audio = pcm16_audio(turn.audio)
+            if turn.early is None:
+                result, engine_ms = await engine_transcribe(app, audio, {"response_format": "verbose_json", "timestamp_granularities[]": ["word"]})
+            else:
+                async with app.state.model.admit():
+                    result, engine_ms = await engine_transcribe(app, audio, {"response_format": "verbose_json", "timestamp_granularities[]": ["word"]}, admitted=True)
+                    await add_speech_context(app.state.model, result, audio, "full", speaker_session_id, early=turn.early)
         except HTTPException as exc: STATS.requests_failed += 1; await emit(realtime_error("transcription_failed", str(exc.detail)) | {"turn_id": turn.turn_id}); queue.task_done(); continue
         finally: STATS.requests_active -= 1
         assert isinstance(result, dict); total_ms = (time.perf_counter() - started) * 1000; STATS.ws_ms.append(total_ms); STATS.engine_ms.append(engine_ms); STATS.engine_ms_sum += engine_ms; STATS.total_ms_sum += total_ms; STATS.audio_seconds_total += len(turn.audio) / 32000
@@ -713,11 +845,17 @@ async def run_turn_worker(app: FastAPI, queue: asyncio.Queue[CompletedTurn], emi
 async def run_vad_events(detector: StreamingVad, events: list[VadEvent], turn_state: dict[str, Any], queue: asyncio.Queue[CompletedTurn], emit, lifecycle):
     for event in events:
         if event.kind == "speech_started": turn_state["id"] = str(int(turn_state.get("next", 0)) + 1); turn_state["next"] = int(turn_state["id"]); await lifecycle("speech_started", turn_state["id"], event)
+        elif event.kind == "speech_frame" and turn_state.get("id"): await lifecycle("speech_frame", turn_state["id"], event)
         elif event.kind == "speech_stopped" and turn_state.get("id"): await lifecycle("speech_stopped", turn_state["id"], event)
         elif event.kind == "turn" and event.audio and turn_state.get("id"):
-            turn = CompletedTurn(turn_state["id"], event.audio, event.audio_start_ms or 0, event.audio_end_ms or 0, "item_" + uuid.uuid4().hex); event.item_id = turn.item_id; turn_state["id"] = None
-            if queue.full(): await emit(realtime_error("turn_queue_full", "completed-turn queue is full; turn was discarded") | {"turn_id": turn.turn_id})
-            else: await queue.put(turn); await lifecycle("committed", turn.turn_id, event)
+            turn = CompletedTurn(turn_state["id"], event.audio, event.audio_start_ms or 0, event.audio_end_ms or 0, "item_" + uuid.uuid4().hex, turn_state.pop("early", None)); event.item_id = turn.item_id; turn_state["id"] = None
+            if queue.full():
+                await emit(realtime_error("turn_queue_full", "completed-turn queue is full; turn was discarded") | {"turn_id": turn.turn_id})
+            else:
+                if turn.early is not None:
+                    await turn.early.end()
+                await queue.put(turn)
+                await lifecycle("committed", turn.turn_id, event)
 
 
 def enabled_value(value: str | None) -> bool:
@@ -728,30 +866,72 @@ def enabled_value(value: str | None) -> bool:
 async def stream_transcriptions(websocket: WebSocket):
     if not credentials_valid(websocket.headers.get("authorization"), websocket.query_params.get("api_key")): await websocket.close(code=1008, reason="invalid API key"); return
     if not await websocket.app.state.model.is_loaded(): await websocket.close(code=1013, reason="model unavailable"); return
+    context = websocket.query_params.get("speech_context", "none")
+    speaker_session_id = websocket.query_params.get("speaker_session_id")
+    if context not in {"none", "full"} or (speaker_session_id is not None and (context != "full" or not SPEAKER_SESSION_ID_RE.fullmatch(speaker_session_id))):
+        await websocket.close(code=1008, reason="invalid speech context or speaker session ID")
+        return
+    identify = context == "full"
+    manager = websocket.app.state.model
+    config = getattr(manager, "config", STACK_CONFIG)
+    early_turns: dict[str, EarlyIdentification] = {}
+    state = {"next": 0, "id": None}
     await websocket.accept(); STATS.websocket_connections_total += 1; STATS.websocket_connections_active += 1; verbose = enabled_value(websocket.query_params.get("verbose")); session_id = request_id(websocket.headers.get("x-request-id")); send_lock = asyncio.Lock()
     async def emit(value):
+        if isinstance(value, tuple):
+            turn = value[0]
+            if turn.early is not None:
+                await turn.early.finalize()
+                turn.early.cancel()
+                early_turns.pop(turn.turn_id, None)
+        elif value.get("type") == "error" and value.get("turn_id") in early_turns:
+            early_turns.pop(value["turn_id"]).cancel()
         async with send_lock:
             if isinstance(value, tuple):
                 turn, result, engine_ms, total_ms = value; output = {"type": "final", "turn_id": turn.turn_id, "text": result.get("text", ""), "duration_ms": round(len(turn.audio) / 32, 1), "engine_ms": round(engine_ms, 1), "total_ms": round(total_ms, 1)}
                 if aggregate := confidence(result): output["confidence"] = aggregate
                 if verbose: output["words"] = result.get("words", [])
+                if identify:
+                    context = result["speech_context"]
+                    context["early_identity"] = turn.early.result.public(turn.early.backend)
+                    output["speech_context"] = context
                 await websocket.send_json(output)
             else: await websocket.send_json(value)
     async def lifecycle(kind, turn_id, event):
-        if kind == "speech_started": await emit({"type": "speech_started", "turn_id": turn_id, "audio_start_ms": round(event.audio_start_ms or 0, 1)})
+        if kind == "speech_started":
+            if identify:
+                async def identified(result, backend):
+                    await emit({"type": "speaker_identification", "turn_id": turn_id, **result.public(backend)})
+                early = EarlyIdentification(getattr(manager, "identity", None), initial=config.identity_initial_speech,
+                                            interval=config.identity_retry_interval, maximum=config.identity_max_seconds,
+                                            emit=identified)
+                early_turns[turn_id] = state["early"] = early
+            await emit({"type": "speech_started", "turn_id": turn_id, "audio_start_ms": round(event.audio_start_ms or 0, 1)})
+        elif kind == "speech_frame":
+            state["early"].add(event.audio, event.start_sample)
         elif kind == "speech_stopped": await emit({"type": "speech_stopped", "turn_id": turn_id, "audio_end_ms": round(event.audio_end_ms or 0, 1)})
     try:
-        detector = await asyncio.to_thread(StreamingVad, Path(__file__).with_name("silero_vad.onnx"), SETTINGS.ws_vad_threshold, SETTINGS.ws_min_silence_ms, SETTINGS.ws_speech_pad_ms, SETTINGS.ws_max_utterance_ms); queue = asyncio.Queue(maxsize=2); state = {"next": 0, "id": None}; worker = asyncio.create_task(run_turn_worker(websocket.app, queue, emit, session_id)); await emit({"type": "ready", "sample_rate": TARGET_RATE, "model": websocket.app.state.model.model_id, "request_id": session_id})
+        detector = await asyncio.to_thread(StreamingVad, Path(__file__).with_name("silero_vad.onnx"), SETTINGS.ws_vad_threshold, SETTINGS.ws_min_silence_ms, SETTINGS.ws_speech_pad_ms, SETTINGS.ws_max_utterance_ms, emit_speech_frames=identify)
+        queue = asyncio.Queue(maxsize=2)
+        worker = asyncio.create_task(run_turn_worker(websocket.app, queue, emit, session_id, speaker_session_id=speaker_session_id))
+        await emit({"type": "ready", "sample_rate": TARGET_RATE, "model": manager.model_id, "request_id": session_id})
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect": return
             if message.get("text") is not None:
                 try: control = json.loads(message["text"])
                 except ValueError: await emit(realtime_error("invalid_control", "control message must be JSON")); continue
+                if not isinstance(control, dict):
+                    await emit(realtime_error("invalid_control", "control message must be an object")); continue
                 if control.get("type") == "commit":
                     event = await asyncio.to_thread(detector.flush)
                     if event: await run_vad_events(detector, [VadEvent("speech_stopped", audio_end_ms=event.audio_end_ms), event], state, queue, emit, lifecycle)
-                elif control.get("type") == "clear": await asyncio.to_thread(detector.clear); state["id"] = None
+                elif control.get("type") == "clear":
+                    if early := state.pop("early", None):
+                        early.cancel()
+                        early_turns.pop(state["id"], None)
+                    await asyncio.to_thread(detector.clear)
+                    state["id"] = None
                 elif control.get("type") == "config":
                     try: values = vad_values(control.get("vad")); await asyncio.to_thread(detector.configure, **values); await emit({"type": "config", "vad": values})
                     except ValueError as exc: await emit(realtime_error("invalid_vad_config", str(exc)))
@@ -763,7 +943,13 @@ async def stream_transcriptions(websocket: WebSocket):
     except WebSocketDisconnect: return
     except Exception as exc: LOG.exception("WebSocket VAD failure"); await emit(realtime_error("vad_unavailable", str(exc)))
     finally:
-        if "worker" in locals(): worker.cancel()
+        tasks = [early.task for early in early_turns.values() if early.task is not None]
+        for early in early_turns.values():
+            early.cancel()
+        if "worker" in locals():
+            worker.cancel()
+            tasks.append(worker)
+        await asyncio.gather(*tasks, return_exceptions=True)
         STATS.websocket_connections_active -= 1
 
 

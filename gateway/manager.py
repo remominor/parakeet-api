@@ -14,7 +14,8 @@ from fastapi import HTTPException
 
 from .artifacts import verify_artifact
 from .backends import TranscribeCppASR, TranscribeCppDiarizer, model_identity
-from .speakers import CampPlusONNX, IdentityService, SpeakerStore
+from .enrollment import EnrollmentService, EnrollmentStore
+from .speakers import CAMPP, REDIMNET2, CampPlusONNX, IdentityService, ReDimNet2ONNX
 
 LOG = logging.getLogger("parakeet-api")
 MAX_ACTIVE_SPEAKER_COMPARISONS = 2
@@ -56,6 +57,28 @@ class StackConfig:
     identity_minimum_audio: float = 1.5
     speaker_session_ttl_seconds: float = 3600
     speaker_session_max: int = 16
+    identity_backend: str = "campp"
+    redimnet2_model: Path = Path("redimnet2_b3_multi.onnx")
+    redimnet2_intra_threads: int = 2
+    redimnet2_inter_threads: int = 1
+    redimnet2_concurrency: int = 1
+    redimnet2_threshold: float = .50
+    redimnet2_margin: float = .05
+    identity_fallback_campp: bool = False
+    identity_initial_speech: float = 1.0
+    identity_retry_interval: float = .25
+    identity_max_seconds: float = 4.0
+
+    def __post_init__(self):
+        if self.identity_backend not in {"campp", "redimnet2"}:
+            raise ValueError("PARAKEET_IDENTITY_BACKEND must be campp or redimnet2")
+        if not (.5 <= self.identity_initial_speech <= self.identity_max_seconds <= 15
+                and .032 <= self.identity_retry_interval <= self.identity_max_seconds):
+            raise ValueError("invalid early speaker identification timing")
+        if not (-1 <= self.redimnet2_threshold <= 1 and 0 <= self.redimnet2_margin <= 2):
+            raise ValueError("invalid ReDimNet2 threshold or margin")
+        if min(self.redimnet2_intra_threads, self.redimnet2_inter_threads, self.redimnet2_concurrency) < 1:
+            raise ValueError("ReDimNet2 thread and concurrency counts must be positive")
 
     @property
     def model_id(self) -> str:
@@ -91,11 +114,22 @@ class StackConfig:
             identity_minimum_audio=float(os.getenv("PARAKEET_IDENTITY_MINIMUM_AUDIO_MS", "1500")) / 1000,
             speaker_session_ttl_seconds=float(os.getenv("PARAKEET_SPEAKER_SESSION_TTL_SECONDS", "3600")),
             speaker_session_max=int(os.getenv("PARAKEET_SPEAKER_SESSION_MAX", "16")),
+            identity_backend=os.getenv("PARAKEET_IDENTITY_BACKEND", "campp").strip().lower(),
+            redimnet2_model=resolve(os.getenv("PARAKEET_REDIMNET2_MODEL_FILE", "redimnet2_b3_multi.onnx"), "redimnet2"),
+            redimnet2_intra_threads=int(os.getenv("PARAKEET_REDIMNET2_INTRA_THREADS", "2")),
+            redimnet2_inter_threads=int(os.getenv("PARAKEET_REDIMNET2_INTER_THREADS", "1")),
+            redimnet2_concurrency=int(os.getenv("PARAKEET_REDIMNET2_CONCURRENCY", "1")),
+            redimnet2_threshold=float(os.getenv("PARAKEET_REDIMNET2_THRESHOLD", ".50")),
+            redimnet2_margin=float(os.getenv("PARAKEET_REDIMNET2_MARGIN", ".05")),
+            identity_fallback_campp=env_bool("PARAKEET_IDENTITY_FALLBACK_CAMPP"),
+            identity_initial_speech=float(os.getenv("PARAKEET_IDENTITY_INITIAL_SPEECH_SECONDS", "1.0")),
+            identity_retry_interval=float(os.getenv("PARAKEET_IDENTITY_RETRY_INTERVAL_SECONDS", ".25")),
+            identity_max_seconds=float(os.getenv("PARAKEET_IDENTITY_MAX_SECONDS", "4.0")),
         )
 
 
 class ModelManager:
-    """Loads ASR first, drains work before unload, and retains CAM++ on CPU."""
+    """Loads ASR first, drains work before unload, and retains speaker models on CPU."""
 
     def __init__(
         self,
@@ -104,6 +138,7 @@ class ModelManager:
         asr_factory: Callable[..., Any] = TranscribeCppASR,
         diarizer_factory: Callable[..., Any] = TranscribeCppDiarizer,
         embedding_factory: Callable[..., Any] = CampPlusONNX,
+        redimnet2_factory: Callable[..., Any] = ReDimNet2ONNX,
     ):
         self.config = config or StackConfig.load()
         self.model_id = self.config.model_id
@@ -128,6 +163,8 @@ class ModelManager:
         self._asr_factory = asr_factory
         self._diarizer_factory = diarizer_factory
         self._embedding_factory = embedding_factory
+        self._redimnet2_factory = redimnet2_factory
+        self._identity_startup_error = None
         # Kept as a no-op compatibility attribute for older operational tests.
         self.process = None
         self.telemetry_at = 0.0
@@ -224,6 +261,30 @@ class ModelManager:
         if value is not None:
             await value.close()
 
+    async def _load_identity(self, key: str) -> IdentityService:
+        cfg = self.config
+        spec = REDIMNET2 if key == "redimnet2" else CAMPP
+        if spec == REDIMNET2:
+            factory, path = self._redimnet2_factory, cfg.redimnet2_model
+            threads = (cfg.redimnet2_intra_threads, cfg.redimnet2_inter_threads, cfg.redimnet2_concurrency)
+            threshold, margin = cfg.redimnet2_threshold, cfg.redimnet2_margin
+            minimum_audio = max(.5, cfg.identity_minimum_audio)
+        else:
+            factory, path = self._embedding_factory, cfg.campp_model
+            threads = (cfg.campp_intra_threads, cfg.campp_inter_threads, cfg.campp_concurrency)
+            threshold, margin = cfg.identity_threshold, cfg.identity_margin
+            minimum_audio = cfg.identity_minimum_audio
+        backend = await asyncio.to_thread(factory, path, intra_threads=threads[0],
+                                          inter_threads=threads[1], concurrency=threads[2])
+        try:
+            store = await asyncio.to_thread(EnrollmentStore, cfg.speaker_store, spec)
+            return IdentityService(backend, store, threshold=threshold, margin=margin,
+                                   minimum_audio=minimum_audio,
+                                   enrollment=EnrollmentService(backend, store, minimum_audio))
+        except BaseException:
+            await self._close(backend)
+            raise
+
     async def _load(self, generation: int) -> None:
         asr = diarizer = None
         embedding = self.embedding
@@ -262,33 +323,30 @@ class ModelManager:
                     components["diarization"] = {"status": "degraded", "required": False, "error": str(exc), "vram_mb": None}
 
             if self.config.identity_enabled:
-                components["identity"] = {"status": "loading", "required": False, "device": "cpu"}
+                requested = self.config.identity_backend
+                component = {"required": False, "device": "cpu", "requested_backend": requested, "vram_mb": 0}
                 try:
-                    # CAM++ deliberately remains resident across GPU unloads.
-                    # Reuse it and restore component reporting on reload.
-                    if embedding is None:
-                        embedding = await asyncio.to_thread(
-                            self._embedding_factory,
-                            self.config.campp_model,
-                            intra_threads=self.config.campp_intra_threads,
-                            inter_threads=self.config.campp_inter_threads,
-                            concurrency=self.config.campp_concurrency,
-                        )
-                        new_embedding = True
                     if identity is None:
-                        store = SpeakerStore(self.config.speaker_store)
-                        identity = IdentityService(
-                            embedding, store,
-                            threshold=self.config.identity_threshold,
-                            margin=self.config.identity_margin,
-                            minimum_audio=self.config.identity_minimum_audio,
-                        )
-                    components["identity"] = {"status": "ready", "required": False, "device": "cpu", "vram_mb": 0}
+                        self._identity_startup_error = None
+                        try:
+                            identity = await self._load_identity(requested)
+                        except Exception as exc:
+                            if requested != "redimnet2" or not self.config.identity_fallback_campp:
+                                raise
+                            self._identity_startup_error = str(exc)
+                            identity = await self._load_identity("campp")
+                        embedding = identity.backend
+                        new_embedding = True
+                    components["identity"] = component | {"status": "ready", "active_backend": identity.spec.key}
+                    if self._identity_startup_error:
+                        components["identity"]["fallback_reason"] = self._identity_startup_error
                 except Exception as exc:
                     if new_embedding:
                         await self._close(embedding); embedding = None; identity = None; new_embedding = False
                     LOG.error("identity component degraded at startup: %s", exc)
-                    components["identity"] = {"status": "degraded", "required": False, "device": "cpu", "error": str(exc), "vram_mb": 0}
+                    components["identity"] = component | {"status": "degraded", "active_backend": None, "error": str(exc)}
+                    if self._identity_startup_error:
+                        components["identity"]["fallback_reason"] = self._identity_startup_error
 
             committed = False
             async with self.lock:
