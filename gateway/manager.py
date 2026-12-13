@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from .artifacts import verify_artifact
 from .backends import TranscribeCppASR, TranscribeCppDiarizer, model_identity
-from .enrollment import EnrollmentService, EnrollmentStore
+from .enrollment import DEFAULT_MAX_RECORDING_SECONDS, EnrollmentService, EnrollmentStore
 from .speakers import CAMPP, REDIMNET2, CampPlusONNX, IdentityService, ReDimNet2ONNX
 
 LOG = logging.getLogger("parakeet-api")
@@ -68,8 +68,11 @@ class StackConfig:
     identity_initial_speech: float = 1.0
     identity_retry_interval: float = .25
     identity_max_seconds: float = 4.0
+    enrollment_max_recording_seconds: int = DEFAULT_MAX_RECORDING_SECONDS
 
     def __post_init__(self):
+        if self.enrollment_max_recording_seconds < 1:
+            raise ValueError("PARAKEET_ENROLLMENT_MAX_RECORDING_SECONDS must be positive")
         if self.identity_backend not in {"campp", "redimnet2"}:
             raise ValueError("PARAKEET_IDENTITY_BACKEND must be campp or redimnet2")
         if not (.5 <= self.identity_initial_speech <= self.identity_max_seconds <= 15
@@ -125,6 +128,9 @@ class StackConfig:
             identity_initial_speech=float(os.getenv("PARAKEET_IDENTITY_INITIAL_SPEECH_SECONDS", "1.0")),
             identity_retry_interval=float(os.getenv("PARAKEET_IDENTITY_RETRY_INTERVAL_SECONDS", ".25")),
             identity_max_seconds=float(os.getenv("PARAKEET_IDENTITY_MAX_SECONDS", "4.0")),
+            enrollment_max_recording_seconds=int(os.getenv(
+                "PARAKEET_ENROLLMENT_MAX_RECORDING_SECONDS", str(DEFAULT_MAX_RECORDING_SECONDS),
+            )),
         )
 
 
@@ -280,7 +286,10 @@ class ModelManager:
             store = await asyncio.to_thread(EnrollmentStore, cfg.speaker_store, spec)
             return IdentityService(backend, store, threshold=threshold, margin=margin,
                                    minimum_audio=minimum_audio,
-                                   enrollment=EnrollmentService(backend, store, minimum_audio))
+                                   enrollment=EnrollmentService(
+                                       backend, store, minimum_audio,
+                                       max_recording_seconds=cfg.enrollment_max_recording_seconds,
+                                   ))
         except BaseException:
             await self._close(backend)
             raise

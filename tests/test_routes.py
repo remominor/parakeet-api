@@ -94,7 +94,9 @@ class RouteTests(unittest.TestCase):
     def setUp(self):
         import gateway.app as module
         self.module = module
-        self.patch = patch.object(module, "ModelManager", return_value=FakeManager())
+        manager = FakeManager()
+        manager.config = dataclasses.replace(module.STACK_CONFIG, identity_backend="campp")
+        self.patch = patch.object(module, "ModelManager", return_value=manager)
         self.patch.start()
         self.client = TestClient(module.app)
         self.client.__enter__()
@@ -284,7 +286,9 @@ class RouteTests(unittest.TestCase):
                 return pcm[pcm > .1]
 
             enrollment.voiced = voiced
-            self.client.app.state.model.identity = IdentityService(backend, store, threshold=.5, margin=.05, enrollment=enrollment)
+            manager = self.client.app.state.model
+            manager.config = dataclasses.replace(manager.config, identity_backend="redimnet2")
+            manager.identity = IdentityService(backend, store, threshold=.5, margin=.05, enrollment=enrollment)
             draft = self.client.post("/v1/speakers/enrollment-preview", files=files)
             self.assertEqual(draft.json()["speech_seconds"], 12)
             created = self.client.post("/v1/speakers/enroll", files=[*files.items(), ("files", ("clipped.wav", clipped, "audio/wav"))],
@@ -297,6 +301,45 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.client.post("/v1/speakers/alice/rebuild").status_code, 200)
             removed = self.client.delete("/v1/speakers/alice/recordings/" + records[0]["recording_id"])
             self.assertEqual(removed.json()["compatibility"], "re_enrollment_required")
+
+    def test_enrollment_rejects_overlong_recordings_without_saving(self):
+        from gateway.speakers import REDIMNET2
+
+        pcm = (6000).to_bytes(2, "little", signed=True)
+        allowed = ("allowed.wav", wav_bytes(pcm * 16000 * 10), "audio/wav")
+        oversized = ("oversized.wav", wav_bytes(pcm * (16000 * 10 + 1)), "audio/wav")
+        backend = FakeEmbedding()
+        backend.spec = REDIMNET2
+
+        async def embed(_pcm):
+            return np.ones(192, np.float32) / np.sqrt(192)
+
+        backend.embed = embed
+        with tempfile.TemporaryDirectory() as directory:
+            store = EnrollmentStore(directory, REDIMNET2)
+            enrollment = EnrollmentService(backend, store, 1.5, max_recording_seconds=10)
+
+            async def voiced(pcm):
+                return pcm
+
+            enrollment.voiced = voiced
+            manager = self.client.app.state.model
+            manager.config = dataclasses.replace(manager.config, identity_backend="redimnet2")
+            manager.identity = IdentityService(backend, store, threshold=.5, margin=.05, enrollment=enrollment)
+            for path in ("/v1/speakers/enrollment-preview", "/v1/speakers/enroll"):
+                with self.subTest(path=path):
+                    response = self.client.post(path, data={"speaker_id": "alice"},
+                                                files=[("files", allowed), ("files", oversized)])
+                    self.assertEqual(response.status_code, 413)
+                    self.assertEqual(response.json()["error"]["message"],
+                                     "enrollment recording exceeds 10 seconds of decoded audio")
+                    self.assertFalse(store.exists("alice"))
+            created = self.client.post("/v1/speakers/enroll", data={"speaker_id": "alice"},
+                                       files={"files": allowed})
+            self.assertEqual(created.status_code, 201)
+            response = self.client.post("/v1/speakers/alice/recordings", files={"files": oversized})
+            self.assertEqual(response.status_code, 413)
+            self.assertEqual(len(store.recordings("alice")), 1)
 
     def test_speaker_enrollment_privacy_duplicate_verify_and_delete(self):
         loud_audio = wav_bytes((1000).to_bytes(2, "little", signed=True) * 32000)

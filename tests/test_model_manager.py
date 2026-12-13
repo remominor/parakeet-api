@@ -4,11 +4,12 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
-from gateway.app import MODEL_ID, ModelManager
+from gateway.app import MODEL_ID, ModelManager, enrollment_service
 from gateway.manager import StackConfig
 
 
@@ -200,6 +201,36 @@ class ModelManagerTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertIsNone(status["active_backend"])
                 self.assertIsNone(manager.identity)
+            await manager.shutdown()
+
+    async def test_enrollment_stays_blocked_during_reload_with_campp_fallback(self):
+        def missing(*_args, **_kwargs):
+            raise FileNotFoundError("B3 checkpoint unavailable")
+
+        warm_entered, warm_release = asyncio.Event(), asyncio.Event()
+        asr = iter([ControlledBackend(), ControlledBackend(warm_entered=warm_entered, warm_release=warm_release)])
+        settings = dataclasses.replace(config(self.root, identity=True), identity_backend="redimnet2",
+                                       identity_fallback_campp=True)
+        manager = ModelManager(settings, asr_factory=lambda *_a, **_k: next(asr),
+                               redimnet2_factory=missing, embedding_factory=lambda *_a, **_k: FakeEmbedding())
+        request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(model=manager))})
+        try:
+            await manager.request_load()
+            await manager.load_task
+            await manager.request_unload()
+            await manager.unload_task
+            await manager.request_load()
+            await asyncio.wait_for(warm_entered.wait(), 2)
+            self.assertEqual(manager.state, "loading")
+            self.assertNotIn("identity", manager.components)
+            self.assertEqual(manager.identity.spec.key, "campp")
+            with self.assertRaises(HTTPException) as raised:
+                enrollment_service(request)
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertEqual(raised.exception.detail, "requested_enrollment_backend_unavailable")
+            self.assertTrue(manager.speaker_comparison_ready)
+        finally:
+            warm_release.set()
             await manager.shutdown()
 
 

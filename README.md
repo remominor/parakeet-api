@@ -206,6 +206,13 @@ use the same API authentication:
 | DELETE | `/v1/speakers/{speaker_id}/recordings/{recording_id}` | Remove one recording and recompute the selected profile |
 | POST | `/v1/speakers/{speaker_id}/rebuild` | Regenerate the selected profile from saved recordings |
 
+Enrollment and preview accept up to 180 seconds of decoded audio per recording
+by default. Set `PARAKEET_ENROLLMENT_MAX_RECORDING_SECONDS` to adjust the limit.
+Over-limit recordings return HTTP 413. Existing upload byte and recording count
+limits also apply. Rebuilds use the same duration limit when a saved recording
+needs to be decoded. If a remaining recording prevents a rebuild during removal,
+the requested recording is still removed and the affected profiles need rebuilding.
+
 After switching to ReDimNet2, use **Rebuild profile** on each existing speaker
 with saved recordings. For recordings kept elsewhere, select the existing
 speaker and append the original audio. A speaker with only a legacy CAM++

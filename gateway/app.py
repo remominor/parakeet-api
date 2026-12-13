@@ -29,7 +29,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from .audio import SAMPLE_RATE as TARGET_RATE, AudioDurationLimitExceeded, DecodedAudio, decode_audio, pcm16_audio, wav_bytes
 from .backends import SpeakerSegment, TranscriptionResult
 from .early_identity import EarlyIdentification, reconcile_early
-from .enrollment import EnrollmentConflict, EnrollmentDecodeError, EnrollmentError, EnrollmentSnapshot, MIN_SECONDS, TARGET_SECONDS, new_recording
+from .enrollment import EnrollmentConflict, EnrollmentDecodeError, EnrollmentDurationError, EnrollmentError, EnrollmentSnapshot, MIN_SECONDS, TARGET_SECONDS, new_recording
 from .fusion import attribute_words, interval_statistics
 from .manager import MAX_ACTIVE_SPEAKER_COMPARISONS, ModelManager, StackConfig
 from .speakers import InsufficientComparisonAudio, REDIMNET2, SPEAKER_ID_RE
@@ -572,8 +572,8 @@ def require_identity(request: Request):
 
 def enrollment_service(request: Request):
     identity = require_identity(request)
-    component = getattr(request.app.state.model, "components", {}).get("identity", {})
-    if identity.enrollment is None or component.get("fallback_reason"):
+    requested_backend = request.app.state.model.config.identity_backend
+    if identity.enrollment is None or identity.spec.key != requested_backend:
         raise HTTPException(503, "requested_enrollment_backend_unavailable")
     return identity.enrollment
 
@@ -599,9 +599,10 @@ async def save_enrollment(service, snapshot, *, removed: str | None = None, allo
     try:
         try:
             embedding, count, seconds = await service.profile(snapshot)
-        except EnrollmentError:
+        except (EnrollmentError, EnrollmentDurationError):
             if removed is None:
                 raise
+            # Removal must remain possible when another legacy recording exceeds the current limit.
             embedding, count, seconds = None, 0, 0.0
         if embedding is None and not allow_empty:
             raise EnrollmentError("insufficient_speech" if snapshot.recordings else "re_enrollment_required")
@@ -613,6 +614,8 @@ async def save_enrollment(service, snapshot, *, removed: str | None = None, allo
                 raise EnrollmentError("no_usable_new_recordings")
             snapshot.recordings = [item for item in snapshot.recordings if item.persisted] + accepted_takes
         record = await asyncio.to_thread(service.store.publish, snapshot, embedding, count, removed=removed)
+    except EnrollmentDurationError as exc:
+        raise HTTPException(413, str(exc)) from exc
     except EnrollmentError as exc:
         raise HTTPException(422, str(exc)) from exc
     except EnrollmentConflict as exc:
@@ -651,6 +654,8 @@ async def preview_enrollment(request: Request, files: list[UploadFile] = File(..
     snapshot = EnrollmentSnapshot("", None, "", 0, await enrollment_uploads(files))
     try:
         await service.prepare(snapshot)
+    except EnrollmentDurationError as exc:
+        raise HTTPException(413, str(exc)) from exc
     except EnrollmentError as exc:
         raise HTTPException(422, str(exc)) from exc
     except EnrollmentDecodeError as exc:

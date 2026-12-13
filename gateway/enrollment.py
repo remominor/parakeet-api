@@ -14,13 +14,14 @@ from pathlib import Path
 import numpy as np
 from av.error import FFmpegError
 
-from .audio import SAMPLE_RATE, decode_audio
+from .audio import SAMPLE_RATE, AudioDurationLimitExceeded, decode_audio
 from .backends import EmbeddingSpec, SpeakerEmbeddingBackend
 from .speakers import CAMPP, REDIMNET2, SpeakerRecord, SpeakerStore, l2_normalize
 from .vad import StreamingVad
 
 TARGET_SECONDS = 45
 MIN_SECONDS = 10
+DEFAULT_MAX_RECORDING_SECONDS = 180
 REFERENCE = 4 * SAMPLE_RATE
 HOP = 2 * SAMPLE_RATE
 VAD_PATH = Path(__file__).with_name("silero_vad.onnx")
@@ -35,6 +36,10 @@ class EnrollmentConflict(RuntimeError):
 
 
 class EnrollmentDecodeError(ValueError):
+    pass
+
+
+class EnrollmentDurationError(ValueError):
     pass
 
 
@@ -246,10 +251,12 @@ class EnrollmentStore(SpeakerStore):
 
 
 class EnrollmentService:
-    def __init__(self, backend: SpeakerEmbeddingBackend, store: EnrollmentStore, minimum_audio: float):
+    def __init__(self, backend: SpeakerEmbeddingBackend, store: EnrollmentStore, minimum_audio: float,
+                 *, max_recording_seconds: int = DEFAULT_MAX_RECORDING_SECONDS):
         self.backend = backend
         self.store = store
         self.minimum_audio = minimum_audio
+        self.max_recording_seconds = max_recording_seconds
         self._vad_session = None
         self._vad_lock = asyncio.Lock()
 
@@ -262,7 +269,11 @@ class EnrollmentService:
 
     async def analyze(self, original: bytes) -> tuple[np.ndarray, float]:
         try:
-            pcm = (await asyncio.to_thread(decode_audio, original)).pcm
+            pcm = (await asyncio.to_thread(
+                decode_audio, original, max_samples=self.max_recording_seconds * SAMPLE_RATE,
+            )).pcm
+        except AudioDurationLimitExceeded as exc:
+            raise EnrollmentDurationError(f"enrollment recording exceeds {self.max_recording_seconds} seconds of decoded audio") from exc
         except (ValueError, FFmpegError, EOFError) as exc:
             raise EnrollmentDecodeError("could not decode enrollment audio") from exc
         if not np.isfinite(pcm).all() or float(np.sqrt(np.mean(np.square(pcm)))) < 1e-4:
